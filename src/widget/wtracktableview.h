@@ -227,6 +227,10 @@ class WTrackTableView : public WLibraryTableView {
     mixxx::Duration m_lastUserAction;
     bool m_selectionChangedSinceLastGuiTick;
     bool m_loadCachedOnly;
+    // How fast the table is scrolling (rows a second, smoothed): see slotScrollValueChanged()
+    mixxx::Duration m_lastScrollTime;
+    int m_lastScrollValue = 0;
+    double m_scrollRowsPerSecond = 0.0;
 
     ControlProxy* m_pCOTGuiTick;
     ControlProxy* m_pKeyNotation;

@@ -155,8 +155,30 @@ void WTrackTableView::enableCachedOnly() {
     m_lastUserAction = mixxx::Time::elapsed();
 }
 
-void WTrackTableView::slotScrollValueChanged(int /*unused*/) {
-    enableCachedOnly();
+void WTrackTableView::slotScrollValueChanged(int value) {
+    // Covers and waveforms are held back only while the table is FLYING (a flick through many rows, each on screen for a
+    // moment): a row that comes into view at a speed a person can read is loaded as it appears. (Any scrolling used to hold
+    // loading back until the table had been still for a moment, so on a slow scroll they showed up late.)
+    constexpr double kFastRowsPerSecond = 22.0;
+    const mixxx::Duration now = mixxx::Time::elapsed();
+    const double seconds = (now - m_lastScrollTime).toDoubleSeconds();
+    const int moved = std::abs(value - m_lastScrollValue);
+    m_lastScrollTime = now;
+    m_lastScrollValue = value;
+    if (seconds <= 0.0 || seconds > 0.25) {
+        // the first step of a new movement: nothing to measure a speed from yet
+        m_scrollRowsPerSecond = 0.0;
+        return;
+    }
+    const double rowHeightPx = verticalScrollMode() == QAbstractItemView::ScrollPerPixel
+            ? std::max(1, verticalHeader()->defaultSectionSize())
+            : 1;
+    const double instantaneous = moved / rowHeightPx / seconds;
+    // smoothed, so one big step of a frame does not count as a flick
+    m_scrollRowsPerSecond = 0.5 * m_scrollRowsPerSecond + 0.5 * instantaneous;
+    if (m_scrollRowsPerSecond > kFastRowsPerSecond) {
+        enableCachedOnly();
+    }
 }
 
 void WTrackTableView::selectionChanged(
