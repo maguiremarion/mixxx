@@ -43,6 +43,11 @@ class WSearchLineEdit : public QComboBox, public WBaseWidget {
 
     void setFocus(Qt::FocusReason focusReason);
 
+    /// If a search box has the focus (the cursor is in it): take it away, WITHOUT running the search the box may be about
+    /// to do. For when something else on the page was picked (a Browse row), so the cursor does not stay blinking in the
+    /// search bar of the next page.
+    static void dropFocusOfCurrent();
+
   protected:
     void resizeEvent(QResizeEvent*) override;
     void focusInEvent(QFocusEvent*) override;

@@ -4,6 +4,7 @@
 #include <rekordbox_anlz.h>
 #include <rekordbox_pdb.h>
 
+#include <functional>
 #include <QDir>
 #include <QMutexLocker>
 #include <QMutex>
@@ -28,7 +29,9 @@
 #include "library/dao/trackschema.h"
 #include "library/tabledelegates/tableitemdelegate.h"
 #include "library/library.h"
+#include "library/browsenav/browsenavsql.h"
 #include "library/queryutil.h"
+#include "waveform/renderers/waveformsignalcolors.h"
 #include "library/rekordbox/rekordboxconstants.h"
 #include "library/trackcollection.h"
 #include "library/trackcollectionmanager.h"
@@ -1220,8 +1223,6 @@ RekordboxPlaylistModel::RekordboxPlaylistModel(QObject* parent,
                   kRekordboxPlaylistsTable,
                   kRekordboxPlaylistTracksTable,
                   trackSource) {
-    m_coverLookupPool.setMaxThreadCount(1);
-    m_coverLookupPool.setThreadPriority(QThread::LowPriority);
     m_prepareTrackPool.setMaxThreadCount(1);
     m_prepareTrackPool.setThreadPriority(QThread::LowPriority);
 }
@@ -1456,12 +1457,41 @@ TrackPointer RekordboxPlaylistModel::getTrack(const QModelIndex& index) const {
 
 namespace {
 
-// Reads the preview waveform ("PWAV": 400 bytes, per byte the low 5 bits are the height and
-// the high 3 bits how white that column is) out of a Rekordbox ANLZ .DAT file.
-QByteArray readPreviewWaveform(const QString& anlzPath) {
+}  // namespace
+
+/// What the Overview column shows for one track.
+struct RekordboxOverview {
+    struct HotCue {
+        int number; // 1 = A, 2 = B ...
+        int timeMs;
+        QRgb color;
+    };
+    // The drive's preview waveform ("PWAV": 400 columns; per byte the low 5 bits are the height and the high 3 bits how white
+    // the column is). Always there when the track has an analysis file.
+    QByteArray mono;
+    // The colour waveform (the ".EXT" file's colour detail, "PWV5", shrunk to 400 columns): per column red, green, blue
+    // (0 to 7, as 0 to 255) and the height (0 to 31, as 0 to 255). Empty when the drive was exported without it.
+    QByteArray color;
+    QList<HotCue> hotCues;
+};
+
+namespace {
+
+/// The tag names of the analysis files are four letters; the .EXT file sits next to the .DAT one
+QString analysisSibling(const QString& anlzPath, const QString& extension) {
+    const QFileInfo info(anlzPath);
+    return info.dir().filePath(info.completeBaseName() + QLatin1Char('.') + extension);
+}
+
+// Reads what the Overview column shows out of a Rekordbox ANLZ .DAT file (the preview waveform and the hot cues) and the
+// .EXT file next to it (the colour waveform, and the colours of the hot cues).
+std::shared_ptr<const RekordboxOverview> readOverview(const QString& anlzPath) {
+    auto pOverview = std::make_shared<RekordboxOverview>();
     if (anlzPath.isEmpty() || !QFile::exists(anlzPath)) {
-        return QByteArray();
+        return pOverview;
     }
+    QMap<int, int> cueTimeByNumber; // hot cue number -> ms
+    QMap<int, QRgb> cueColorByNumber;
     try {
         std::ifstream ifs(anlzPath.toStdString(), std::ifstream::binary);
         kaitai::kstream ks(&ifs);
@@ -1470,21 +1500,131 @@ QByteArray readPreviewWaveform(const QString& anlzPath) {
             if (section->fourcc() == rekordbox_anlz_t::SECTION_TAGS_WAVE_PREVIEW) {
                 auto* pTag = static_cast<rekordbox_anlz_t::wave_preview_tag_t*>(section->body());
                 const std::string data = pTag->data();
-                return QByteArray(data.data(), static_cast<qsizetype>(data.size()));
+                pOverview->mono = QByteArray(data.data(), static_cast<qsizetype>(data.size()));
+            } else if (section->fourcc() == rekordbox_anlz_t::SECTION_TAGS_CUES) {
+                auto* pTag = static_cast<rekordbox_anlz_t::cue_tag_t*>(section->body());
+                if (pTag->type() == rekordbox_anlz_t::CUE_LIST_TYPE_HOT_CUES) {
+                    for (const auto& entry : *pTag->cues()) {
+                        if (entry->hot_cue() > 0) {
+                            cueTimeByNumber.insert(static_cast<int>(entry->hot_cue()), static_cast<int>(entry->time()));
+                        }
+                    }
+                }
             }
         }
     } catch (...) {
         // unreadable analysis file: the track just shows no overview
     }
-    return QByteArray();
+
+    const QString extPath = analysisSibling(anlzPath, QStringLiteral("EXT"));
+    if (QFile::exists(extPath)) {
+        try {
+            std::ifstream ifs(extPath.toStdString(), std::ifstream::binary);
+            kaitai::kstream ks(&ifs);
+            rekordbox_anlz_t anlz = rekordbox_anlz_t(&ks);
+            for (const auto& section : *anlz.sections()) {
+                if (section->fourcc() == rekordbox_anlz_t::SECTION_TAGS_WAVE_COLOR_SCROLL) {
+                    auto* pTag = static_cast<rekordbox_anlz_t::wave_color_scroll_tag_t*>(section->body());
+                    const std::string data = pTag->entries();
+                    const auto columns = static_cast<int>(pTag->len_entries());
+                    if (pTag->len_entry_bytes() == 2 && columns > 0 &&
+                            static_cast<int>(data.size()) >= columns * 2) {
+                        // Two bytes a column: red, green, blue (3 bits each), height (5 bits), two unused bits. Shrunk to
+                        // 400 columns: the colour of a stretch is the mean of its columns, each counting as much as it is
+                        // tall (quiet columns have no real colour), the height is their mean.
+                        constexpr int kOut = 400;
+                        QByteArray out(kOut * 4, 0);
+                        for (int x = 0; x < kOut; ++x) {
+                            const int from = static_cast<int>(static_cast<qint64>(x) * columns / kOut);
+                            const int to = std::max(from + 1, static_cast<int>(static_cast<qint64>(x + 1) * columns / kOut));
+                            double r = 0, g = 0, b = 0, weight = 0, height = 0;
+                            for (int i = from; i < to && i < columns; ++i) {
+                                const auto value = static_cast<quint16>(
+                                        (static_cast<quint8>(data[2 * i]) << 8) | static_cast<quint8>(data[2 * i + 1]));
+                                const int h = (value >> 2) & 0x1F;
+                                const double w = h + 0.25;
+                                r += w * (value >> 13);
+                                g += w * ((value >> 10) & 7);
+                                b += w * ((value >> 7) & 7);
+                                weight += w;
+                                height += h;
+                            }
+                            const int n = std::max(1, std::min(to, columns) - from);
+                            out[x * 4 + 0] = static_cast<char>(static_cast<int>(255.0 * r / (7.0 * weight)));
+                            out[x * 4 + 1] = static_cast<char>(static_cast<int>(255.0 * g / (7.0 * weight)));
+                            out[x * 4 + 2] = static_cast<char>(static_cast<int>(255.0 * b / (7.0 * weight)));
+                            out[x * 4 + 3] = static_cast<char>(static_cast<int>(255.0 * (height / n) / 31.0));
+                        }
+                        pOverview->color = out;
+                    }
+                } else if (section->fourcc() == rekordbox_anlz_t::SECTION_TAGS_CUES_2) {
+                    auto* pTag = static_cast<rekordbox_anlz_t::cue_extended_tag_t*>(section->body());
+                    if (pTag->type() == rekordbox_anlz_t::CUE_LIST_TYPE_HOT_CUES) {
+                        for (const auto& entry : *pTag->cues()) {
+                            if (entry->hot_cue() > 0) {
+                                // A hot cue's colour is in its own RGB fields (as when the track is loaded);
+                                // the colour id is only filled in for memory cues.
+                                const int r = static_cast<int>(entry->color_red());
+                                const int g = static_cast<int>(entry->color_green());
+                                const int b = static_cast<int>(entry->color_blue());
+                                if ((r | g | b) != 0) {
+                                    cueColorByNumber.insert(static_cast<int>(entry->hot_cue()), qRgb(r, g, b));
+                                } else {
+                                    const mixxx::RgbColor color = colorFromID(static_cast<int>(entry->color_id()));
+                                    if (color != kColorForIDNoColor) {
+                                        cueColorByNumber.insert(static_cast<int>(entry->hot_cue()),
+                                                QRgb(static_cast<mixxx::RgbColor::code_t>(color)) | 0xFF000000u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            // no colour waveform for this track: the preview waveform is drawn instead
+        }
+    }
+
+    for (auto it = cueTimeByNumber.cbegin(); it != cueTimeByNumber.cend(); ++it) {
+        pOverview->hotCues.append({it.key(), it.value(), cueColorByNumber.value(it.key(), qRgb(0xff, 0xff, 0xff))});
+    }
+    return pOverview;
 }
 
-// Draws the Rekordbox preview waveform as a mirrored bar graph, orange fading to white.
+/// The skin's waveform palette: the low / mid / high colours of the main waveform (set on the <Library> node)
+struct OverviewPalette {
+    QColor low{0x00, 0x55, 0xE1};
+    QColor mid{0xFF, 0xA6, 0x00};
+    QColor high{0xFF, 0xFF, 0x88};
+};
+
+QWidget* findLibraryParent(QWidget* pWidget) {
+    while (pWidget) {
+        if (qobject_cast<WLibrary*>(pWidget)) {
+            return pWidget;
+        }
+        pWidget = pWidget->parentWidget();
+    }
+    return nullptr;
+}
+
+// Draws the overview of a track: its waveform in the colours of the main waveform (the single-colour preview when the drive
+// has no colour waveform), with a mark for each hot cue.
 class RekordboxOverviewDelegate : public TableItemDelegate {
   public:
     RekordboxOverviewDelegate(QTableView* pTableView, const RekordboxPlaylistModel* pModel)
             : TableItemDelegate(pTableView),
               m_pModel(pModel) {
+        if (auto* pLibrary = qobject_cast<WLibrary*>(findLibraryParent(pTableView))) {
+            const WaveformSignalColors colors = pLibrary->getOverviewSignalColors();
+            if (colors.getRgbLowColor().isValid() && colors.getRgbMidColor().isValid() &&
+                    colors.getRgbHighColor().isValid()) {
+                m_palette.low = colors.getRgbLowColor();
+                m_palette.mid = colors.getRgbMidColor();
+                m_palette.high = colors.getRgbHighColor();
+            }
+        }
     }
 
     void paintItem(QPainter* painter,
@@ -1494,11 +1634,11 @@ class RekordboxOverviewDelegate : public TableItemDelegate {
         if (!m_pModel) {
             return;
         }
-        const QByteArray data = m_pModel->previewWaveform(index);
-        if (data.isEmpty()) {
+        const std::shared_ptr<const RekordboxOverview> pOverview = m_pModel->previewWaveform(index);
+        if (!pOverview || pOverview->mono.isEmpty()) {
             return;
         }
-        const QRect area = option.rect.adjusted(2, 4, -2, -4);
+        const QRect area = option.rect.adjusted(2, 2, -2, -3);
         if (area.width() <= 0 || area.height() <= 0) {
             return;
         }
@@ -1510,41 +1650,181 @@ class RekordboxOverviewDelegate : public TableItemDelegate {
             m_cachedSize = area.size();
             m_cachedRatio = ratio;
         }
-        const quint64 key = static_cast<quint64>(qHash(data, 0));
+        const quint64 key = static_cast<quint64>(reinterpret_cast<quintptr>(pOverview.get()));
         auto it = m_pixmaps.constFind(key);
         if (it == m_pixmaps.constEnd()) {
             if (m_pixmaps.size() > 300) {
                 m_pixmaps.clear(); // far more than a screenful: start over
             }
-            it = m_pixmaps.insert(key, render(data, area.size(), ratio));
+            it = m_pixmaps.insert(key,
+                    render(*pOverview, m_pModel->trackDurationSec(index), area.size(), ratio, m_palette));
         }
         painter->drawPixmap(area.topLeft(), it.value());
     }
 
   private:
-    static QPixmap render(const QByteArray& data, const QSize& size, qreal ratio) {
+    static QColor mix(const OverviewPalette& palette, double low, double mid, double high) {
+        // Rekordbox's three bands are balanced differently from the ones this program analyses: over the tracks of the
+        // library its highs have about 32 % of the energy (the main waveform's: 18 %), its mids 24 % (31 %), its lows 44 %
+        // (51 %). Left as they are the pale "high" colour takes over and the table looks washed out next to the
+        // main waveform, so each band is scaled to the balance the main waveform has on average.
+        constexpr double kLowGain = 1.0;
+        constexpr double kMidGain = 1.11;
+        constexpr double kHighGain = 0.46;
+        low *= kLowGain;
+        mid *= kMidGain;
+        high *= kHighGain;
+        // As the main waveform does: the bands' colours added up by how much each has, scaled so the brightest component is full
+        double r = low * palette.low.redF() + mid * palette.mid.redF() + high * palette.high.redF();
+        double g = low * palette.low.greenF() + mid * palette.mid.greenF() + high * palette.high.greenF();
+        double b = low * palette.low.blueF() + mid * palette.mid.blueF() + high * palette.high.blueF();
+        const double top = std::max({r, g, b});
+        if (top <= 0.0) {
+            return QColor(0x55, 0x55, 0x55);
+        }
+        return QColor::fromRgbF(r / top, g / top, b / top);
+    }
+
+    static QPixmap render(const RekordboxOverview& overview,
+            double durationSec,
+            const QSize& size,
+            qreal ratio,
+            const OverviewPalette& palette) {
         QPixmap pixmap(size * ratio);
         pixmap.setDevicePixelRatio(ratio);
         pixmap.fill(Qt::transparent);
         QPainter painter(&pixmap);
-        const double halfHeight = size.height() / 2.0;
-        const int count = static_cast<int>(data.size());
+        // The top of the cell is kept clear of the waveform for the hot cues' flags, so a flag is always on a plain
+        // background and never on the waveform (the flags are in every row, so the waveforms are all the same height)
+        QFont flagFont = painter.font();
+        flagFont.setPixelSize(std::clamp(static_cast<int>(std::lround(size.height() * 0.24)), 7, 8));
+        flagFont.setBold(false);
+        const QFontMetrics flagMetrics(flagFont);
+        // a capital letter with room above and below it (what the overview's flags have too)
+        const int tagHeight = flagMetrics.capHeight() + 5;
+        const int strip = std::min(tagHeight + 1, size.height() * 45 / 100);
+        const double halfHeight = (size.height() - strip) / 2.0;
+        const double centerY = strip + halfHeight;
+        const bool colored = overview.color.size() >= 400 * 4;
+        const int count = colored ? 400 : static_cast<int>(overview.mono.size());
         for (int x = 0; x < size.width(); ++x) {
-            const int i = std::min(count - 1, x * count / size.width());
-            const auto value = static_cast<quint8>(data.at(i));
-            const double amplitude = (value & 0x1F) / 31.0 * halfHeight;
-            const double white = (value >> 5) / 7.0;
-            // orange, fading to white where Rekordbox marks the column "whiter" (it is blue in
-            // Rekordbox itself; orange here so it doesn't clash with the blue row highlight)
-            painter.setPen(QColor(255,
-                    static_cast<int>(122 + 133 * white),
-                    static_cast<int>(26 + 229 * white)));
-            painter.drawLine(QLineF(x + 0.5, halfHeight - amplitude, x + 0.5, halfHeight + amplitude));
+            const int from = std::min(count - 1, x * count / size.width());
+            const int to = std::max(from + 1, std::min(count, (x + 1) * count / size.width()));
+            if (colored) {
+                double r = 0, g = 0, b = 0, h = 0;
+                for (int i = from; i < to; ++i) {
+                    r += static_cast<quint8>(overview.color.at(i * 4 + 0));
+                    g += static_cast<quint8>(overview.color.at(i * 4 + 1));
+                    b += static_cast<quint8>(overview.color.at(i * 4 + 2));
+                    h = std::max<double>(h, static_cast<quint8>(overview.color.at(i * 4 + 3)));
+                }
+                const int n = to - from;
+                const QColor color = mix(palette, r / n / 255.0, g / n / 255.0, b / n / 255.0);
+                // the colour waveform's heights are small (a mean over 150 columns a second): scaled up a little so the
+                // picture fills the cell like the preview did
+                const double amplitude = std::min(1.0, h / 255.0 * 1.6) * halfHeight;
+                painter.setPen(color);
+                painter.drawLine(QLineF(x + 0.5, centerY - std::max(amplitude, 0.5), x + 0.5, centerY + std::max(amplitude, 0.5)));
+            } else {
+                const auto value = static_cast<quint8>(overview.mono.at(from));
+                const double amplitude = (value & 0x1F) / 31.0 * halfHeight;
+                const double white = (value >> 5) / 7.0;
+                // orange, fading to white where Rekordbox marks the column "whiter" (it is blue in
+                // Rekordbox itself; orange here so it doesn't clash with the blue row highlight)
+                painter.setPen(QColor(255,
+                        static_cast<int>(122 + 133 * white),
+                        static_cast<int>(26 + 229 * white)));
+                painter.drawLine(QLineF(x + 0.5, centerY - amplitude, x + 0.5, centerY + amplitude));
+            }
+        }
+        // The hot cues, drawn the same as on the overview of a loaded track: a thin line in the cue's colour (with a dark
+        // edge each side) over the whole height, and centred on it at the top, in the clear strip above the waveform, a
+        // small solid box with the cue's letter (A, B, C ...), like the head of a pin. The box is left out where it would
+        // sit on the one before it; its line is still drawn.
+        if (durationSec > 0.0 && !overview.hotCues.isEmpty()) {
+            painter.setFont(flagFont);
+            const QFontMetrics& metrics = flagMetrics;
+
+            struct Mark {
+                int x;
+                const RekordboxOverview::HotCue* pCue;
+                QChar letter;
+                int boxLeft = 0;
+                int boxWidth = 0;
+                bool boxShown = false;
+            };
+            QList<Mark> marks;
+            for (const RekordboxOverview::HotCue& cue : overview.hotCues) {
+                const double fraction = cue.timeMs / 1000.0 / durationSec;
+                if (fraction >= 0.0 && fraction <= 1.0) {
+                    Mark mark;
+                    mark.x = std::clamp(static_cast<int>(fraction * size.width()), 2, size.width() - 3);
+                    mark.pCue = &cue;
+                    mark.letter = QChar(QLatin1Char(static_cast<char>('A' + std::clamp(cue.number, 1, 26) - 1)));
+                    marks.append(mark);
+                }
+            }
+            std::sort(marks.begin(), marks.end(), [](const Mark& a, const Mark& b) { return a.x < b.x; });
+
+            // where the boxes go: centred on their lines (kept inside the cell), none on top of the one before
+            int lastBoxRight = -1000;
+            for (Mark& mark : marks) {
+                mark.boxWidth = std::max(tagHeight, metrics.horizontalAdvance(mark.letter) + 4);
+                mark.boxLeft = std::clamp(mark.x - mark.boxWidth / 2, 0, std::max(0, size.width() - mark.boxWidth));
+                mark.boxShown = mark.boxLeft >= lastBoxRight + 1;
+                if (mark.boxShown) {
+                    lastBoxRight = mark.boxLeft + mark.boxWidth;
+                }
+            }
+
+            const auto drawLine = [&](const Mark& mark, int top) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(0, 0, 0, 190));
+                painter.drawRect(QRect(mark.x - 1, top, 3, size.height() - top));
+                painter.setBrush(QColor(mark.pCue->color));
+                painter.drawRect(QRect(mark.x, top, 1, size.height() - top));
+            };
+
+            // the lines of the cues that have no box go first: a box covers them where they cross it
+            for (const Mark& mark : std::as_const(marks)) {
+                if (!mark.boxShown) {
+                    drawLine(mark, 0);
+                }
+            }
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            const auto linear = [](double v) {
+                return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+            };
+            for (const Mark& mark : std::as_const(marks)) {
+                if (!mark.boxShown) {
+                    continue;
+                }
+                const QRectF boxRect(mark.boxLeft, 0, mark.boxWidth, tagHeight);
+                const QColor fill(mark.pCue->color);
+                painter.setBrush(fill);
+                painter.setPen(QPen(QColor(0, 0, 0, 120), 1.0));
+                painter.drawRoundedRect(boxRect.adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0);
+                // dark letter on a light cue colour, white on a dark one
+                const double luminance = 0.2126 * linear(fill.redF()) + 0.7152 * linear(fill.greenF()) +
+                        0.0722 * linear(fill.blueF());
+                painter.setPen(luminance > 0.25 ? QColor(0x10, 0x10, 0x10) : QColor(0xff, 0xff, 0xff));
+                // centred by the capital's height, so there is room above the letter as well as below
+                painter.drawText(QPointF(mark.boxLeft + (mark.boxWidth - metrics.horizontalAdvance(mark.letter)) / 2.0,
+                                         (tagHeight + metrics.capHeight() + 1) / 2),
+                        QString(mark.letter));
+            }
+            // the line below each box starts on the box's bottom row, so its colour runs on into the box
+            for (const Mark& mark : std::as_const(marks)) {
+                if (mark.boxShown) {
+                    drawLine(mark, tagHeight - 1);
+                }
+            }
         }
         return pixmap;
     }
 
     QPointer<const RekordboxPlaylistModel> m_pModel;
+    OverviewPalette m_palette;
     mutable QHash<quint64, QPixmap> m_pixmaps;
     mutable QSize m_cachedSize;
     mutable qreal m_cachedRatio = 0;
@@ -1563,34 +1843,43 @@ QAbstractItemDelegate* RekordboxPlaylistModel::delegateForColumn(
     return BaseExternalPlaylistModel::delegateForColumn(index, pParent);
 }
 
-QByteArray RekordboxPlaylistModel::previewWaveform(const QModelIndex& index) const {
+double RekordboxPlaylistModel::trackDurationSec(const QModelIndex& index) const {
+    // The edit role is the raw number of seconds; what getFieldVariant() gives (the display role) is text like "3:45",
+    // which would read as 0
+    return index.sibling(index.row(), fieldIndex(ColumnCache::COLUMN_LIBRARYTABLE_DURATION))
+            .data(Qt::EditRole)
+            .toDouble();
+}
+
+std::shared_ptr<const RekordboxOverview> RekordboxPlaylistModel::previewWaveform(
+        const QModelIndex& index) const {
     const QString anlzPath =
             getFieldVariant(index, ColumnCache::COLUMN_REKORDBOX_ANALYZE_PATH).toString();
     if (anlzPath.isEmpty()) {
-        return QByteArray();
+        return nullptr;
     }
     const auto cached = m_previewByAnlzPath.constFind(anlzPath);
     if (cached != m_previewByAnlzPath.constEnd()) {
         return cached.value();
     }
-    if (m_previewLookupStarted.contains(anlzPath)) {
-        return QByteArray(); // being read
+    if (m_previewQueue.isQueued(anlzPath) && !m_previewQueue.isBuried(anlzPath)) {
+        return nullptr; // being read
     }
-    m_previewLookupStarted.insert(anlzPath);
 
     QPointer<RekordboxPlaylistModel> self(const_cast<RekordboxPlaylistModel*>(this));
-    (void)QtConcurrent::run(&m_coverLookupPool, [self, anlzPath]() {
-        const QByteArray preview = readPreviewWaveform(anlzPath);
+    m_previewQueue.queue(anlzPath, [self, anlzPath]() {
+        const std::shared_ptr<const RekordboxOverview> overview = readOverview(anlzPath);
         if (!self) {
             return;
         }
         QMetaObject::invokeMethod(
                 self.data(),
-                [self, anlzPath, preview]() {
+                [self, anlzPath, overview]() {
                     if (!self) {
                         return;
                     }
-                    self->m_previewByAnlzPath.insert(anlzPath, preview);
+                    self->m_previewQueue.done(anlzPath);
+                    self->m_previewByAnlzPath.insert(anlzPath, overview);
                     // One repaint of the column for a burst of results.
                     if (self->m_previewRefreshQueued) {
                         return;
@@ -1608,7 +1897,7 @@ QByteArray RekordboxPlaylistModel::previewWaveform(const QModelIndex& index) con
                 },
                 Qt::QueuedConnection);
     });
-    return QByteArray();
+    return nullptr;
 }
 
 CoverInfo RekordboxPlaylistModel::getCoverInfo(const QModelIndex& index) const {
@@ -1620,10 +1909,9 @@ CoverInfo RekordboxPlaylistModel::getCoverInfo(const QModelIndex& index) const {
     if (cached != m_coverInfoByLocation.constEnd()) {
         return cached.value();
     }
-    if (m_coverLookupStarted.contains(location)) {
+    if (m_coverQueue.isQueued(location) && !m_coverQueue.isBuried(location)) {
         return CoverInfo(); // being looked up
     }
-    m_coverLookupStarted.insert(location);
 
     // Guess from the file itself on the worker thread, without adding it to the Mixxx
     // library or creating Track objects (only plain file/tag/image functions are used).
@@ -1631,7 +1919,7 @@ CoverInfo RekordboxPlaylistModel::getCoverInfo(const QModelIndex& index) const {
     // too so the file isn't read again.
     const QString album = getFieldString(index, ColumnCache::COLUMN_LIBRARYTABLE_ALBUM);
     QPointer<RekordboxPlaylistModel> self(const_cast<RekordboxPlaylistModel*>(this));
-    (void)QtConcurrent::run(&m_coverLookupPool, [self, location, album]() {
+    m_coverQueue.queue(location, [self, location, album]() {
         CoverInfo coverInfo;
         if (QFile::exists(location)) {
             const mixxx::FileInfo fileInfo(location);
@@ -1650,6 +1938,7 @@ CoverInfo RekordboxPlaylistModel::getCoverInfo(const QModelIndex& index) const {
                     if (!self) {
                         return;
                     }
+                    self->m_coverQueue.done(location);
                     self->m_coverInfoByLocation.insert(location, coverInfo);
                     // Repaint the Cover Art column once for a burst of results.
                     if (self->m_coverRefreshQueued) {
@@ -1785,6 +2074,17 @@ RekordboxFeature::RekordboxFeature(
     createPlaylistTracksTable(database, kRekordboxPlaylistTracksTable);
     transaction.commit();
 
+    // The Browse pages update when a drive turns up, goes or has been read (this runs after the feature's own slots)
+    // (a moment later, after the feature has put its own state in order)
+    const auto tellNavigator = [this]() {
+        QTimer::singleShot(0, this, [this]() {
+            if (m_pNavigator) {
+                m_pNavigator->providerChanged();
+            }
+        });
+    };
+    connect(&m_devicesFutureWatcher, &QFutureWatcherBase::finished, this, tellNavigator);
+    connect(&m_tracksFutureWatcher, &QFutureWatcherBase::finished, this, tellNavigator);
     connect(&m_devicesFutureWatcher,
             &QFutureWatcher<QList<TreeItem*>>::finished,
             this,
@@ -2036,7 +2336,8 @@ void RekordboxFeature::activateChild(const QModelIndex& index) {
     }
 }
 
-void RekordboxFeature::openPlaylistDeferred(const QString& label, const QString& playlist) {
+void RekordboxFeature::openPlaylistDeferred(
+        const QString& label, const QString& playlist, const QString& trackFilterSql) {
     // Show the "Loading" page now and do the heavy part (building the track list: an SQL query,
     // the column setup, the delegates) a moment later, once that page has been painted. The tap
     // answers at once; only the list itself takes its time. A newer tap supersedes this one.
@@ -2044,14 +2345,216 @@ void RekordboxFeature::openPlaylistDeferred(const QString& label, const QString&
     // anyway, and trying to made the stall worse.
     const quint64 token = ++m_openToken;
     showLoadingPage(label, tr("Loading tracks..."), false);
-    QTimer::singleShot(60, this, [this, token, playlist]() {
+    QTimer::singleShot(60, this, [this, token, playlist, trackFilterSql]() {
         if (token != m_openToken) {
             return;
         }
         qDebug() << "Activate Rekordbox Playlist: " << playlist;
-        m_pRekordboxPlaylistModel->setPlaylist(playlist);
+        m_pRekordboxPlaylistModel->setPlaylist(playlist, trackFilterSql);
         emit showTrackModel(m_pRekordboxPlaylistModel);
     });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// BrowseNavProvider: the nested Browse pages. Each drive offers Playlists / Artists / Albums / Genres / Keys / BPM Ranges
+// / All Tracks; the lists of artists and so on are read from the drive's tracks (the "All Tracks" playlist). A drive is
+// known to the Browse pages by its cleaned-up path, the same for Rekordbox and Serato, so one USB stick with both is one row.
+
+QString RekordboxFeature::navName() const {
+    return QStringLiteral("Rekordbox");
+}
+
+TreeItem* RekordboxFeature::navDeviceItem(const QString& key) const {
+    TreeItem* root = m_pSidebarModel->getRootItem();
+    for (int i = 0; i < root->childRows(); ++i) {
+        TreeItem* pItem = root->child(i);
+        const QList<QVariant> data = pItem->getData().toList();
+        if (data.size() >= 2 && QDir::cleanPath(data[0].toString()) == key) {
+            return pItem;
+        }
+    }
+    return nullptr;
+}
+
+QList<BrowseNavEntry> RekordboxFeature::navSources() {
+    QList<BrowseNavEntry> result;
+    TreeItem* root = m_pSidebarModel->getRootItem();
+    for (int i = 0; i < root->childRows(); ++i) {
+        TreeItem* pItem = root->child(i);
+        const QList<QVariant> data = pItem->getData().toList();
+        if (data.size() < 2) {
+            continue;
+        }
+        BrowseNavEntry entry;
+        entry.label = pItem->getLabel();
+        entry.key = QDir::cleanPath(data[0].toString());
+        entry.icon = QStringLiteral("usb");
+        if (data.size() >= 3 && data[2].toString() == IS_DRIVE_ROW) {
+            entry.ejectPath = data[0].toString(); // a drive that can be taken out
+        }
+        result.append(entry);
+    }
+    return result;
+}
+
+bool RekordboxFeature::navNeedsPrepare(const QString& source) {
+    TreeItem* pItem = navDeviceItem(source);
+    if (!pItem) {
+        return false;
+    }
+    const QList<QVariant> data = pItem->getData().toList();
+    return data[0].toString() == m_parsingDevicePath || data[1].toString() == IS_RECORDBOX_DEVICE;
+}
+
+void RekordboxFeature::navPrepare(const QString& source) {
+    TreeItem* pItem = navDeviceItem(source);
+    if (!pItem) {
+        return;
+    }
+    const QList<QVariant> data = pItem->getData().toList();
+    if (data[1].toString() == IS_RECORDBOX_DEVICE) {
+        startDeviceParse(pItem, false);
+    }
+}
+
+/// The tree item whose children are the drive's playlists and folders (the "Playlists" folder, or the drive itself)
+TreeItem* RekordboxFeature::navPlaylistsParent(TreeItem* pDevice) const {
+    for (int i = 0; i < pDevice->childRows(); ++i) {
+        TreeItem* pChild = pDevice->child(i);
+        const QList<QVariant> data = pChild->getData().toList();
+        if (!data.isEmpty() && data[0].toString().isEmpty() && pChild->hasChildren()) {
+            return pChild; // the "Playlists" folder
+        }
+    }
+    return pDevice;
+}
+
+QList<BrowseNavEntry> RekordboxFeature::navChildren(const QString& source, const QStringList& sub) {
+    QList<BrowseNavEntry> out;
+    TreeItem* pDevice = navDeviceItem(source);
+    if (!pDevice) {
+        return out;
+    }
+    const QString devicePath = pDevice->getData().toList().value(0).toString();
+    QSqlDatabase database = m_pTrackCollection->database();
+    const int allId = browsenav::playlistIdForName(database, kRekordboxPlaylistsTable, devicePath);
+
+    if (sub.isEmpty()) {
+        const auto add = [&out](const QString& label, const QString& key, bool leaf, const QString& detail) {
+            BrowseNavEntry entry;
+            entry.label = label;
+            entry.key = key;
+            entry.leaf = leaf;
+            entry.detail = detail;
+            entry.icon = key; // the pictures are named after the categories
+            out.append(entry);
+        };
+        // How many there are of each (the tracks, albums, artists ...): the same kind of count as on All Tracks
+        const auto count = [&](const QString& category) {
+            return allId >= 0 ? QString::number(browsenav::valueCount(database,
+                                        kRekordboxLibraryTable,
+                                        kRekordboxPlaylistTracksTable,
+                                        allId,
+                                        category))
+                              : QString();
+        };
+        std::function<int(TreeItem*)> countPlaylists = [&](TreeItem* pParent) {
+            int total = 0;
+            for (int i = 0; i < pParent->childRows(); ++i) {
+                TreeItem* pChild = pParent->child(i);
+                const QList<QVariant> childData = pChild->getData().toList();
+                if (!childData.isEmpty() && childData[0].toString() == devicePath) {
+                    continue; // "All Tracks"
+                }
+                total += pChild->hasChildren() ? countPlaylists(pChild) : 1;
+            }
+            return total;
+        };
+        const QString total = allId >= 0
+                ? QString::number(browsenav::trackCount(database, kRekordboxPlaylistTracksTable, allId))
+                : QString();
+        // The order the DJ asked for: All Tracks, Playlists, then the lists to pick from
+        add(tr("All Tracks"), QStringLiteral("all"), true, total);
+        add(tr("Playlists"), QStringLiteral("playlists"), false,
+                QString::number(countPlaylists(navPlaylistsParent(pDevice))));
+        add(tr("Albums"), QStringLiteral("albums"), false, count(QStringLiteral("albums")));
+        add(tr("Artists"), QStringLiteral("artists"), false, count(QStringLiteral("artists")));
+        add(tr("BPM Ranges"), QStringLiteral("bpm"), false, count(QStringLiteral("bpm")));
+        add(tr("Keys"), QStringLiteral("keys"), false, count(QStringLiteral("keys")));
+        add(tr("Genres"), QStringLiteral("genres"), false, count(QStringLiteral("genres")));
+        return out;
+    }
+
+    const QString category = sub.first();
+    if (category == QLatin1String("playlists")) {
+        TreeItem* pParent = navPlaylistsParent(pDevice);
+        for (int i = 1; i < sub.size() && pParent; ++i) {
+            pParent = pParent->child(sub.at(i).toInt());
+        }
+        if (!pParent) {
+            return out;
+        }
+        for (int row = 0; row < pParent->childRows(); ++row) {
+            TreeItem* pChild = pParent->child(row);
+            const QList<QVariant> data = pChild->getData().toList();
+            if (!data.isEmpty() && data[0].toString() == devicePath) {
+                continue; // "All Tracks", listed above
+            }
+            BrowseNavEntry entry;
+            entry.label = pChild->getLabel();
+            entry.key = QString::number(row);
+            entry.leaf = !pChild->hasChildren();
+            entry.detail = pChild->hasChildren() ? QString::number(pChild->childRows()) : QString();
+            entry.icon = pChild->hasChildren() ? QStringLiteral("folder") : QStringLiteral("playlist");
+            out.append(entry);
+        }
+        browsenav::sortEntries(&out, true);
+        return out;
+    }
+    if (allId < 0) {
+        return out;
+    }
+    return browsenav::valueList(
+            database, kRekordboxLibraryTable, kRekordboxPlaylistTracksTable, allId, category);
+}
+
+void RekordboxFeature::navOpen(const QString& source, const QStringList& sub, const QString& label) {
+    if (sub.isEmpty()) {
+        return;
+    }
+    TreeItem* pDevice = navDeviceItem(source);
+    if (!pDevice) {
+        return;
+    }
+    const QString devicePath = pDevice->getData().toList().value(0).toString();
+    const QString category = sub.first();
+    if (category == QLatin1String("all")) {
+        openPlaylistDeferred(label, devicePath);
+        return;
+    }
+    if (category == QLatin1String("playlists")) {
+        TreeItem* pItem = navPlaylistsParent(pDevice);
+        for (int i = 1; i < sub.size() && pItem; ++i) {
+            pItem = pItem->child(sub.at(i).toInt());
+        }
+        if (!pItem) {
+            return;
+        }
+        const QList<QVariant> data = pItem->getData().toList();
+        if (!data.isEmpty() && !data[0].toString().isEmpty()) {
+            openPlaylistDeferred(label, data[0].toString());
+        }
+        return;
+    }
+    if (sub.size() < 2) {
+        return;
+    }
+    QSqlDatabase database = m_pTrackCollection->database();
+    const QString predicate =
+            browsenav::filterPredicate(database, kRekordboxLibraryTable, category, sub.at(1));
+    if (!predicate.isEmpty()) {
+        openPlaylistDeferred(label, devicePath, predicate);
+    }
 }
 
 void RekordboxFeature::onRekordboxDevicesFound() {

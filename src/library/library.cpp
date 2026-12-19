@@ -5,6 +5,8 @@
 #include <QMessageBox>
 
 #include "control/controlobject.h"
+#include "control/controlproxy.h"
+#include "control/controlpushbutton.h"
 #include "controllers/keyboard/keyboardeventfilter.h"
 #include "library/analysis/analysisfeature.h"
 #include "library/autodj/autodjfeature.h"
@@ -21,6 +23,9 @@
 #include "library/libraryfeature.h"
 #include "library/mixxxlibraryfeature.h"
 #include "library/recording/recordingfeature.h"
+#include "library/browsenav/browsenavigator.h"
+#include "library/browsenav/dlgbrowsenav.h"
+#include "library/browsenav/toolsnavprovider.h"
 #include "library/rekordbox/rekordboxfeature.h"
 #include "library/rhythmbox/rhythmboxfeature.h"
 #include "library/serato/seratofeature.h"
@@ -71,6 +76,11 @@ Library::Library(
           m_pDbConnectionPool(std::move(pDbConnectionPool)),
           m_pTrackCollectionManager(pTrackCollectionManager),
           m_pSidebarModel(make_parented<SidebarModel>(this)),
+          m_pBrowseNavigator(new BrowseNavigator(this)),
+          m_pTabBrowse(std::make_unique<ControlPushButton>(
+                  ConfigKey(QStringLiteral("[Skin]"), QStringLiteral("tab_browse")))),
+          m_pTabTools(std::make_unique<ControlPushButton>(
+                  ConfigKey(QStringLiteral("[Skin]"), QStringLiteral("tab_tools")))),
           m_pLibraryControl(make_parented<LibraryControl>(this)),
           m_pSearchEnabled(std::make_unique<ControlObject>(
                   ConfigKey(QStringLiteral("[Library]"), QStringLiteral("search_enabled")))),
@@ -78,6 +88,18 @@ Library::Library(
           m_pKeyNotation(std::make_unique<ControlObject>(
                   mixxx::library::prefs::kKeyNotationConfigKey, false)) {
     qRegisterMetaType<LibraryRemovalType>("LibraryRemovalType");
+
+    // The BROWSE / TOOLS tabs (see library.h): a tap on one writes its control
+    m_pTabBrowse->setButtonMode(mixxx::control::ButtonMode::Toggle);
+    m_pTabTools->setButtonMode(mixxx::control::ButtonMode::Toggle);
+    connect(m_pTabBrowse.get(), &ControlObject::valueChanged, this, [this](double value) {
+        onTabTapped(false, value);
+    });
+    connect(m_pTabTools.get(), &ControlObject::valueChanged, this, [this](double value) {
+        onTabTapped(true, value);
+    });
+    connect(m_pBrowseNavigator, &BrowseNavigator::rootChanged, this, &Library::syncTabs);
+    connect(m_pBrowseNavigator, &BrowseNavigator::refreshDrivesRequested, this, &Library::refreshDrives);
 
     DateFormatChangedBroadcaster::createInstance();
 
@@ -149,9 +171,16 @@ Library::Library(
             &BrowseFeature::slotLibraryScanFinished);
     addFeature(m_pBrowseFeature);
 
-    addFeature(new RecordingFeature(this, m_pConfig, pRecordingManager));
+    auto* pRecordingFeature = new RecordingFeature(this, m_pConfig, pRecordingManager);
+    addFeature(pRecordingFeature);
 
-    addFeature(new SetlogFeature(this, UserSettingsPointer(m_pConfig)));
+    auto* pSetlogFeature = new SetlogFeature(this, UserSettingsPointer(m_pConfig));
+    addFeature(pSetlogFeature);
+
+    // The Tools page of the Browse navigation: Auto DJ, History and Recordings
+    m_pToolsNav = std::make_unique<ToolsNavProvider>(
+            m_pAutoDJFeature.get(), pSetlogFeature, pRecordingFeature);
+    m_pBrowseNavigator->setToolsProvider(m_pToolsNav.get());
 
     m_pAnalysisFeature = make_parented<AnalysisFeature>(this, m_pConfig);
     connect(m_pPlaylistFeature,
@@ -192,13 +221,21 @@ Library::Library(
     // periodically. Not ideal performance wise.
     if (m_pConfig->getValue(
                 ConfigKey(kConfigGroup, "ShowRekordboxLibrary"), true)) {
-        addFeature(new RekordboxFeature(this, m_pConfig));
+        auto* pRekordboxFeature = new RekordboxFeature(this, m_pConfig);
+        addFeature(pRekordboxFeature);
+        m_pBrowseNavigator->registerProvider(pRekordboxFeature);
     }
 
     if (m_pConfig->getValue(
                 ConfigKey(kConfigGroup, "ShowSeratoLibrary"), true)) {
-        addFeature(new SeratoFeature(this, m_pConfig));
+        auto* pSeratoFeature = new SeratoFeature(this, m_pConfig);
+        addFeature(pSeratoFeature);
+        m_pBrowseNavigator->registerProvider(pSeratoFeature);
     }
+
+    // The Computer (folders of the drives) is a source of the Browse pages too, listed after the drives that have a
+    // Rekordbox or Serato library
+    m_pBrowseNavigator->registerProvider(m_pBrowseFeature.get());
 
     for (const auto& externalTrackCollection : m_pTrackCollectionManager->externalCollections()) {
         auto* feature = externalTrackCollection->newLibraryFeature(this, m_pConfig);
@@ -413,6 +450,30 @@ void Library::bindLibraryWidget(
             this,
             &Library::slotLoadTrackToPlayer);
     m_pLibraryWidget->registerView(m_sTrackViewName, pTrackTableView);
+
+    // The nested Browse pages' list (see BrowseNavigator)
+    static const QString kBrowseNavViewName = QStringLiteral("BROWSENAV");
+    m_pLibraryWidget->registerView(kBrowseNavViewName,
+            new DlgBrowseNav(m_pLibraryWidget, m_pBrowseNavigator));
+    connect(m_pBrowseNavigator,
+            &BrowseNavigator::showListPage,
+            this,
+            [this]() {
+                emit switchToView(QStringLiteral("BROWSENAV"));
+                updateBrowseSearch(true);
+            });
+    connect(m_pBrowseNavigator,
+            &BrowseNavigator::changed,
+            this,
+            [this]() {
+                // A page can become long enough to search once its drive has been read
+                if (m_pLibraryWidget && m_pLibraryWidget->isViewActive(QStringLiteral("BROWSENAV"))) {
+                    updateBrowseSearch(false);
+                }
+            });
+    m_pBrowseNavigator->setLeafShownCheck([this]() {
+        return m_pLibraryWidget && m_pLibraryWidget->isViewActive(m_sTrackViewName);
+    });
 
     connect(m_pLibraryWidget,
             &WLibrary::setLibraryFocus,
@@ -697,6 +758,37 @@ void Library::slotCreateCrate() {
 void Library::onSkinLoadFinished() {
     // Enable the default selection when a new skin is loaded.
     m_pSidebarModel->activateDefaultSelection();
+
+    // The skin has made [Tab],library (the Library page of its page stack): keep the BROWSE / TOOLS tabs in step with it
+    m_pTabLibrary = std::make_unique<ControlProxy>(
+            ConfigKey(QStringLiteral("[Tab]"), QStringLiteral("library")), this);
+    m_pTabLibrary->connectValueChanged(this, [this](double) { syncTabs(); });
+    syncTabs();
+}
+
+void Library::syncTabs() {
+    // Which tab is lit: the one of the root the Browse pages are at, while the Library page is on screen
+    const bool libraryShown = m_pTabLibrary && m_pTabLibrary->get() > 0.5;
+    const bool tools = m_pBrowseNavigator->root() == BrowseNavigator::Root::Tools;
+    m_syncingTabs = true;
+    m_pTabBrowse->set(libraryShown && !tools ? 1.0 : 0.0);
+    m_pTabTools->set(libraryShown && tools ? 1.0 : 0.0);
+    m_syncingTabs = false;
+}
+
+void Library::onTabTapped(bool tools, double value) {
+    if (m_syncingTabs || !m_pTabLibrary) {
+        return;
+    }
+    if (value > 0.5) {
+        // to this tab: its root, on the Library page
+        m_pBrowseNavigator->setRoot(tools ? BrowseNavigator::Root::Tools : BrowseNavigator::Root::Sources);
+        m_pTabLibrary->set(1.0);
+    } else {
+        // the lit tab again: back to the decks, as BROWSE always did
+        m_pTabLibrary->set(0.0);
+    }
+    syncTabs();
 }
 
 bool Library::requestAddDir(const QString& dir) {
@@ -837,6 +929,21 @@ void Library::setEditMetadataSelectedClick(bool enabled) {
     emit setSelectedClick(enabled);
 }
 
+void Library::updateBrowseSearch(bool force) {
+    // The search box narrows the rows of the Browse list pages that are long (playlists, albums, artists...); the short
+    // ones (the drives, the categories) have none. It is only touched when that changes, so typing is not disturbed.
+    const bool wanted = m_pBrowseNavigator->searchable();
+    if (!force && wanted == m_browseSearchShown) {
+        return;
+    }
+    m_browseSearchShown = wanted;
+    if (wanted) {
+        emit restoreSearch(m_pBrowseNavigator->filter());
+    } else {
+        emit disableSearch();
+    }
+}
+
 void Library::slotSearchInCurrentView() {
     m_pLibraryControl->setLibraryFocus(FocusWidget::Searchbar, Qt::ShortcutFocusReason);
 }
@@ -861,10 +968,12 @@ void Library::searchTracksInCollection(const QString& query) {
 }
 
 void Library::showAutoDJ() {
-    m_pAutoDJFeature->activate();
-    emit switchToView(kAutoDJViewName);
-    // Select it but don't scroll there
-    m_pSidebarModel->slotFeatureSelect(m_pAutoDJFeature, QModelIndex(), false);
+    // Auto DJ is one of the Tools: the page, on the TOOLS tab
+    m_pBrowseNavigator->showTool(QStringLiteral("autodj"));
+    if (m_pTabLibrary) {
+        m_pTabLibrary->set(1.0);
+    }
+    syncTabs();
 }
 
 #ifdef __ENGINEPRIME__

@@ -1465,6 +1465,12 @@ add_library(
   src/library/itunes/itunestrackmodel.cpp
   src/library/itunes/itunesxmlimporter.cpp
   src/library/library_prefs.cpp
+  src/library/browsenav/browsenavigator.cpp
+  src/library/browsenav/browsenavicons.cpp
+  src/library/browsenav/browsenavsql.cpp
+  src/library/browsenav/driveeject.cpp
+  src/library/browsenav/dlgbrowsenav.cpp
+  src/library/browsenav/toolsnavprovider.cpp
   src/library/library.cpp
   src/library/librarycontrol.cpp
   src/library/libraryfeature.cpp
@@ -1806,15 +1812,16 @@ add_library(
   src/widget/weffectparameternamebase.cpp
   src/widget/weffectpushbutton.cpp
   src/widget/weffectselector.cpp
+  src/widget/wtoastnotice.cpp
   src/widget/wfindonwebmenu.cpp
   src/widget/whotcuebutton.cpp
   src/widget/wimagestore.cpp
   src/widget/wkey.cpp
   src/widget/wknob.cpp
   src/widget/wknobcomposed.cpp
-  src/widget/wtoastnotice.cpp
   src/widget/wlabel.cpp
   src/widget/wlibrary.cpp
+  src/widget/wbrowsecrumbs.cpp
   src/widget/wlibrarysidebar.cpp
   src/widget/wlibrarytableview.cpp
   src/widget/wlibrarytextbrowser.cpp

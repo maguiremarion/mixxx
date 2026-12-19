@@ -18,6 +18,10 @@
 
 class AnalysisFeature;
 class AutoDJFeature;
+class BrowseNavigator;
+class ControlProxy;
+class ControlPushButton;
+class ToolsNavProvider;
 class BrowseFeature;
 class ControlObject;
 class CrateFeature;
@@ -74,6 +78,11 @@ class Library: public QObject {
     /// Look for Rekordbox drives and read them in the background (e.g. after a USB stick was
     /// plugged in), without changing what is shown.
     void preloadRekordboxDevices();
+
+    /// The nested Browse pages (sources > database > category > item > tracks)
+    BrowseNavigator* browseNavigator() const {
+        return m_pBrowseNavigator;
+    }
 
     /// Everything that lists drives, read again: Rekordbox / Serato exports and the Computer
     /// entry's Removable Devices.
@@ -194,6 +203,10 @@ class Library: public QObject {
       void onPlayerManagerTrackAnalyzerIdle();
 
   private:
+    void updateBrowseSearch(bool force);
+    void onTabTapped(bool tools, double value);
+    void syncTabs();
+
     const UserSettingsPointer m_pConfig;
 
     // The Mixxx database connection pool
@@ -202,6 +215,17 @@ class Library: public QObject {
     const QPointer<TrackCollectionManager> m_pTrackCollectionManager;
 
     parented_ptr<SidebarModel> m_pSidebarModel;
+    BrowseNavigator* m_pBrowseNavigator;
+    /// Whether the search box is on for the Browse list page that is showing (see updateBrowseSearch())
+    bool m_browseSearchShown = false;
+    // The BROWSE and TOOLS tabs of the top bar. Both show the Library page; they differ in which root the Browse
+    // navigator is at (Sources or Tools), so each tab has a control of its own that says whether IT is the lit one
+    // ([Skin],tab_browse / tab_tools: written by a tap on the tab, kept in step with the page and the root).
+    std::unique_ptr<ControlPushButton> m_pTabBrowse;
+    std::unique_ptr<ControlPushButton> m_pTabTools;
+    std::unique_ptr<ControlProxy> m_pTabLibrary; // [Tab],library: 1 while the Library page is the one on screen
+    bool m_syncingTabs = false;
+    std::unique_ptr<ToolsNavProvider> m_pToolsNav;
     parented_ptr<LibraryControl> m_pLibraryControl;
     // [Library],search_enabled: 0 on the pages that have nothing to search (the search box then
     // shows "- - -"), so the skin can hide the box and give its row to the page

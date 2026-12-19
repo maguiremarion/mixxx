@@ -98,7 +98,8 @@ Qt::ItemFlags BaseExternalPlaylistModel::flags(const QModelIndex& index) const {
     return readOnlyFlags(index);
 }
 
-void BaseExternalPlaylistModel::setPlaylist(const QString& playlist_path) {
+void BaseExternalPlaylistModel::setPlaylist(
+        const QString& playlist_path, const QString& trackFilterSql) {
     VERIFY_OR_DEBUG_ASSERT(!playlist_path.isEmpty()) {
         return;
     }
@@ -124,42 +125,58 @@ void BaseExternalPlaylistModel::setPlaylist(const QString& playlist_path) {
         return;
     }
 
-    setPlaylistById(playlistId);
+    setPlaylistById(playlistId, trackFilterSql);
 }
 
-void BaseExternalPlaylistModel::setPlaylistById(int playlistId) {
+int BaseExternalPlaylistModel::searchTextKey(int playlistId, const QString& filter) const {
+    return filter.isEmpty() ? playlistId : static_cast<int>(qHash(filter) ^ static_cast<uint>(playlistId));
+}
+
+void BaseExternalPlaylistModel::setPlaylistById(int playlistId, const QString& trackFilterSql) {
     // Store search text
     QString currSearch = currentSearch();
     if (m_currentPlaylistId != kInvalidPlaylistId) {
+        const int key = searchTextKey(m_currentPlaylistId, m_currentFilter);
         if (!currSearch.trimmed().isEmpty()) {
-            m_searchTexts.insert(m_currentPlaylistId, currSearch);
+            m_searchTexts.insert(key, currSearch);
         } else {
-            m_searchTexts.remove(m_currentPlaylistId);
+            m_searchTexts.remove(key);
         }
     }
 
     const auto playlistIdNumber =
             QString::number(playlistId);
-    const auto playlistViewTable =
-            QStringLiteral("%1_%2")
-                    .arg(
-                            m_playlistTracksTable,
-                            playlistIdNumber);
+    const auto playlistViewTable = trackFilterSql.isEmpty()
+            ? QStringLiteral("%1_%2").arg(m_playlistTracksTable, playlistIdNumber)
+            // (a view per filter: temporary views are kept for the session)
+            : QStringLiteral("%1_%2_f%3")
+                      .arg(m_playlistTracksTable,
+                              playlistIdNumber,
+                              QString::number(qHash(trackFilterSql), 16));
     // The ordering of columns is relevant (see below)!
     auto playlistViewColumns = QStringList{
             PLAYLISTTRACKSTABLE_TRACKID,
             PLAYLISTTRACKSTABLE_POSITION,
             QStringLiteral("'' AS ") + LIBRARYTABLE_PREVIEW};
+    // A filtered list (one artist, one key...) is numbered from 1: the positions the tracks have in the whole playlist
+    // (28, 92, 112 ...) mean nothing there. The order stays the playlist's own.
+    QStringList viewSelectColumns = playlistViewColumns;
+    if (!trackFilterSql.isEmpty()) {
+        viewSelectColumns[1] = QStringLiteral("ROW_NUMBER() OVER (ORDER BY ") + PLAYLISTTRACKSTABLE_POSITION +
+                QStringLiteral(") AS ") + PLAYLISTTRACKSTABLE_POSITION;
+    }
     const auto queryString =
             QStringLiteral(
                     "CREATE TEMPORARY VIEW IF NOT EXISTS %1 AS "
-                    "SELECT %2 FROM %3 WHERE playlist_id=%4")
+                    "SELECT %2 FROM %3 WHERE playlist_id=%4%5")
                     .arg(FieldEscaper(m_database)
                                     .escapeString(playlistViewTable),
-                            playlistViewColumns.join(","),
+                            viewSelectColumns.join(","),
                             m_playlistTracksTable,
                             // Using bindValue() for playlist_id would fail: Parameter count mismatch
-                            playlistIdNumber);
+                            playlistIdNumber,
+                            trackFilterSql.isEmpty() ? QString()
+                                                     : QStringLiteral(" AND (") + trackFilterSql + QStringLiteral(")"));
 
     QSqlQuery query(m_database);
     query.prepare(queryString);
@@ -169,12 +186,13 @@ void BaseExternalPlaylistModel::setPlaylistById(int playlistId) {
     }
 
     m_currentPlaylistId = playlistId;
+    m_currentFilter = trackFilterSql;
     playlistViewColumns.last() = LIBRARYTABLE_PREVIEW;
     setTable(playlistViewTable, playlistViewColumns.first(), playlistViewColumns, m_trackSource);
     setDefaultSort(fieldIndex(ColumnCache::COLUMN_PLAYLISTTRACKSTABLE_POSITION),
             Qt::AscendingOrder);
     // Restore search text
-    setSearch(m_searchTexts.value(m_currentPlaylistId));
+    setSearch(m_searchTexts.value(searchTextKey(m_currentPlaylistId, m_currentFilter)));
 }
 
 TrackId BaseExternalPlaylistModel::doGetTrackId(const TrackPointer& pTrack) const {
@@ -203,12 +221,15 @@ TrackModel::Capabilities BaseExternalPlaylistModel::getCapabilities() const {
 }
 
 QString BaseExternalPlaylistModel::modelKey(bool noSearch) const {
+    const QString filterPart = m_currentFilter.isEmpty()
+            ? QString()
+            : QStringLiteral("~") + QString::number(qHash(m_currentFilter), 16);
     if (noSearch) {
         return kModelName +
-                QString::number(m_currentPlaylistId);
+                QString::number(m_currentPlaylistId) + filterPart;
     }
     return kModelName +
-            QString::number(m_currentPlaylistId) +
+            QString::number(m_currentPlaylistId) + filterPart +
             QStringLiteral("#") +
             currentSearch();
 }

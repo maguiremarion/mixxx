@@ -514,6 +514,19 @@ void WSearchLineEdit::focusOutEvent(QFocusEvent* event) {
     }
 }
 
+void WSearchLineEdit::dropFocusOfCurrent() {
+    for (QWidget* pWidget = QApplication::focusWidget(); pWidget; pWidget = pWidget->parentWidget()) {
+        auto* pBox = qobject_cast<WSearchLineEdit*>(pWidget);
+        if (pBox) {
+            // A search still waiting for the typing to pause would run when the focus goes (focusOutEvent) and
+            // search for text that has just been replaced: drop it.
+            pBox->m_debouncingTimer.stop();
+            pBox->clearFocus();
+            return;
+        }
+    }
+}
+
 void WSearchLineEdit::hideEvent(QHideEvent* event) {
     QComboBox::hideEvent(event);
     // Let go of the focus too: otherwise the box takes it back when the page is shown again, and that

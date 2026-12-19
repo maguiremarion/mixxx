@@ -14,7 +14,9 @@
 #include "library/trackcollectionmanager.h"
 #include "library/treeitem.h"
 #include "moc_browsefeature.cpp"
+#include "library/browsenav/browsenavsql.h"
 #include "preferences/dialog/dlgpreferences.h"
+#include "sources/soundsourceproxy.h"
 #include "widget/wlibrary.h"
 #include "widget/wlibrarysidebar.h"
 #include "widget/wlibrarytextbrowser.h"
@@ -435,6 +437,10 @@ std::vector<std::unique_ptr<TreeItem>> createRemovableDevices() {
 } // namespace
 
 void BrowseFeature::refreshDevices() {
+    // the nested Browse pages list the drives too: tell them
+    if (m_pNavigator) {
+        m_pNavigator->providerChanged();
+    }
     for (int row = 0; row < m_pSidebarModel->rowCount(); ++row) {
         const QModelIndex idx = m_pSidebarModel->index(row, 0);
         const auto* pItem = static_cast<const TreeItem*>(idx.internalPointer());
@@ -673,4 +679,140 @@ QString BrowseFeature::getLastRightClickedPath() const {
 
 void BrowseFeature::invalidateRightClickIndex() {
     m_lastRightClickedIndex = QModelIndex();
+}
+
+// BrowseNavProvider: the Computer in the nested Browse pages. One source row ("Computer"); under it the plugged-in drives, then
+// the folders of a drive, and in each folder a row with the tracks that are in it.
+namespace {
+const QString kComputerSource = QStringLiteral("computer");
+
+struct NavDevice {
+    QString name;
+    QString path; // without a closing slash
+};
+
+QList<NavDevice> navDevices() {
+    QList<NavDevice> devices;
+#if defined(__APPLE__)
+    const QFileInfoList volumes = QDir(QStringLiteral("/Volumes")).entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo& volume : volumes) {
+        devices.append({volume.fileName(), volume.absoluteFilePath()});
+    }
+#else
+    const std::vector<std::unique_ptr<TreeItem>> items = createRemovableDevices();
+    for (const auto& pItem : items) {
+        devices.append({pItem->getLabel(), QDir::cleanPath(pItem->getData().toString())});
+    }
+#endif
+    return devices;
+}
+
+int countTracksIn(const QDir& dir) {
+    int count = 0;
+    const QStringList files = dir.entryList(QDir::Files);
+    for (const QString& file : files) {
+        if (SoundSourceProxy::isFileNameSupported(file)) {
+            ++count;
+        }
+    }
+    return count;
+}
+} // namespace
+
+QList<BrowseNavEntry> BrowseFeature::navSources() {
+    QList<BrowseNavEntry> sources;
+    // Every drive that is plugged in: the way into one that has no Rekordbox or Serato library (the navigator leaves
+    // out the ones that do: their library lists them)...
+    const QList<NavDevice> devices = navDevices();
+    for (const NavDevice& device : devices) {
+        BrowseNavEntry entry;
+        entry.label = device.name;
+        entry.key = device.path;
+        entry.icon = QStringLiteral("usb");
+        entry.ejectPath = device.path;
+        sources.append(entry);
+    }
+    // ... and the Computer, under Local Media
+    BrowseNavEntry computer;
+    computer.label = tr("Computer");
+    computer.key = kComputerSource;
+    computer.icon = QStringLiteral("computer");
+    computer.section = QStringLiteral("local");
+    sources.append(computer);
+    return sources;
+}
+
+QList<BrowseNavEntry> BrowseFeature::navChildren(const QString& source, const QStringList& sub) {
+    QList<BrowseNavEntry> entries;
+    // a drive's own row opens its top folder; the Computer opens the list of drives
+    const bool computer = source == kComputerSource;
+    if (computer && sub.isEmpty()) {
+        // the drives that are plugged in, each with its eject button
+        const QList<NavDevice> devices = navDevices();
+        for (const NavDevice& device : devices) {
+            BrowseNavEntry entry;
+            entry.label = device.name;
+            entry.key = device.path;
+            entry.icon = QStringLiteral("usb");
+            entry.ejectPath = device.path;
+            entries.append(entry);
+        }
+        browsenav::sortEntries(&entries, false);
+        return entries;
+    }
+
+    // a folder: the tracks in it first, then its folders
+    const QString folder = sub.isEmpty() ? source : sub.last();
+    const QDir dir(folder);
+    const int tracks = countTracksIn(dir);
+    if (tracks > 0) {
+        BrowseNavEntry entry;
+        entry.label = tr("Tracks in this folder");
+        entry.detail = QString::number(tracks);
+        entry.key = folder;
+        entry.leaf = true;
+        entry.icon = QStringLiteral("all");
+        entries.append(entry);
+    }
+    QList<BrowseNavEntry> folders;
+    const QFileInfoList subDirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo& subDir : subDirs) {
+#if defined(__APPLE__)
+        if (subDir.fileName().endsWith(QStringLiteral(".app"))) {
+            continue; // an application, not a folder to look in
+        }
+#endif
+        BrowseNavEntry entry;
+        entry.label = subDir.fileName();
+        entry.key = subDir.absoluteFilePath();
+        entry.icon = QStringLiteral("folder");
+        folders.append(entry);
+    }
+    browsenav::sortEntries(&folders, false);
+    entries += folders;
+    return entries;
+}
+
+void BrowseFeature::navOpen(const QString& source, const QStringList& sub, const QString& label) {
+    Q_UNUSED(label);
+    // The leaf row's key is the folder (a drive's own row is its top folder)
+    const QString folder = sub.isEmpty() ? source : sub.last();
+    if (folder == kComputerSource) {
+        return;
+    }
+    // As the sidebar tree opened a folder: its path with a closing slash
+    const QString path = QDir::cleanPath(folder) + QChar('/');
+    auto dirInfo = mixxx::FileInfo(path);
+    auto dirAccess = mixxx::FileAccess(dirInfo);
+    if (!dirAccess.isReadable()) {
+        if (Sandbox::askForAccess(&dirInfo)) {
+            dirAccess = mixxx::FileAccess(dirInfo);
+        } else {
+            return;
+        }
+    }
+    emit saveModelState();
+    m_browseModel.setPath(std::move(dirAccess));
+    emit showTrackModel(&m_proxyModel);
+    emit enableCoverArtDisplay(false);
 }

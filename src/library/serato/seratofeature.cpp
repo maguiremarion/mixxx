@@ -1,5 +1,6 @@
 #include "library/serato/seratofeature.h"
 
+#include <functional>
 #include <QBuffer>
 #include <QMap>
 #include <QStandardPaths>
@@ -10,6 +11,7 @@
 
 #include "library/dao/trackschema.h"
 #include "library/library.h"
+#include "library/browsenav/browsenavsql.h"
 #include "library/queryutil.h"
 #include "library/serato/seratoplaylistmodel.h"
 #include "library/trackcollection.h"
@@ -954,6 +956,16 @@ SeratoFeature::SeratoFeature(
     createPlaylistTracksTable(database, kSeratoPlaylistTracksTable);
     transaction.commit();
 
+    // The Browse pages update when a drive turns up, goes or has been read (a moment later, after the feature's own slots)
+    const auto tellNavigator = [this]() {
+        QTimer::singleShot(0, this, [this]() {
+            if (m_pNavigator) {
+                m_pNavigator->providerChanged();
+            }
+        });
+    };
+    connect(&m_databasesFutureWatcher, &QFutureWatcherBase::finished, this, tellNavigator);
+    connect(&m_tracksFutureWatcher, &QFutureWatcherBase::finished, this, tellNavigator);
     connect(&m_databasesFutureWatcher,
             &QFutureWatcher<QList<TreeItem*>>::finished,
             this,
@@ -1105,6 +1117,8 @@ void SeratoFeature::activateChild(const QModelIndex& index) {
     qDebug() << "SeratoFeature::activateChild " << item->getLabel();
 
     if (!isPlaylist) {
+        m_navPrepareOnly = false;
+        m_parsingDatabasePath = playlist;
         // Let a worker thread do the parsing
         m_tracksFuture = QtConcurrent::run(parseDatabase, static_cast<Library*>(parent())->dbConnectionPool(), item);
         m_tracksFutureWatcher.setFuture(m_tracksFuture);
@@ -1187,9 +1201,247 @@ void SeratoFeature::onTracksFound() {
     m_pSidebarModel->triggerRepaint();
 
     QString databasePlaylist = m_tracksFuture.result();
+    const bool prepareOnly = m_navPrepareOnly;
+    m_navPrepareOnly = false;
+    m_parsingDatabasePath.clear();
 
+    if (prepareOnly) {
+        // The Browse pages only wanted the drive read: its lists are there now, nothing is put on screen
+        return;
+    }
     qDebug() << "Show Serato Database Playlist: " << databasePlaylist;
     emit saveModelState();
     m_pSeratoPlaylistModel->setPlaylist(databasePlaylist);
     emit showTrackModel(m_pSeratoPlaylistModel);
+}
+
+void SeratoFeature::openPlaylist(const QString& playlist, const QString& trackFilterSql) {
+    emit saveModelState();
+    m_pSeratoPlaylistModel->setPlaylist(playlist, trackFilterSql);
+    emit showTrackModel(m_pSeratoPlaylistModel);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// BrowseNavProvider (see RekordboxFeature): a drive is known to the Browse pages by its cleaned-up path.
+
+QString SeratoFeature::navName() const {
+    return QStringLiteral("Serato");
+}
+
+namespace {
+QString seratoDriveKey(const QList<QVariant>& data) {
+    // {database file, parsed yet?, drive row marker, the drive's own folder}
+    if (data.size() >= 4 && !data[3].toString().isEmpty()) {
+        return QDir::cleanPath(data[3].toString());
+    }
+    // (the database file is <drive>/_Serato_/database V2)
+    return QDir::cleanPath(QFileInfo(data[0].toString()).absoluteDir().absoluteFilePath(QStringLiteral("..")));
+}
+} // namespace
+
+TreeItem* SeratoFeature::navDatabaseItem(const QString& key) const {
+    TreeItem* root = m_pSidebarModel->getRootItem();
+    for (int i = 0; i < root->childRows(); ++i) {
+        TreeItem* pItem = root->child(i);
+        const QList<QVariant> data = pItem->getData().toList();
+        if (data.size() >= 2 && seratoDriveKey(data) == key) {
+            return pItem;
+        }
+    }
+    return nullptr;
+}
+
+QList<BrowseNavEntry> SeratoFeature::navSources() {
+    QList<BrowseNavEntry> result;
+    TreeItem* root = m_pSidebarModel->getRootItem();
+    for (int i = 0; i < root->childRows(); ++i) {
+        TreeItem* pItem = root->child(i);
+        const QList<QVariant> data = pItem->getData().toList();
+        if (data.size() < 2) {
+            continue;
+        }
+        BrowseNavEntry entry;
+        entry.label = pItem->getLabel();
+        entry.key = seratoDriveKey(data);
+        entry.icon = QStringLiteral("usb");
+        if (data.size() >= 4 && !data[2].toString().isEmpty()) {
+            entry.ejectPath = data[3].toString(); // a drive that can be taken out
+        }
+        result.append(entry);
+    }
+    return result;
+}
+
+bool SeratoFeature::navNeedsPrepare(const QString& source) {
+    TreeItem* pItem = navDatabaseItem(source);
+    if (!pItem) {
+        return false;
+    }
+    const QList<QVariant> data = pItem->getData().toList();
+    return !data[1].toBool() || data[0].toString() == m_parsingDatabasePath;
+}
+
+void SeratoFeature::navPrepare(const QString& source) {
+    TreeItem* pItem = navDatabaseItem(source);
+    if (!pItem || !m_parsingDatabasePath.isEmpty()) {
+        return; // gone, or another drive is being read: the pages ask again when it is done
+    }
+    QList<QVariant> data = pItem->getData().toList();
+    if (data[1].toBool()) {
+        return;
+    }
+    m_navPrepareOnly = true;
+    m_parsingDatabasePath = data[0].toString();
+    m_tracksFuture = QtConcurrent::run(parseDatabase, static_cast<Library*>(parent())->dbConnectionPool(), pItem);
+    m_tracksFutureWatcher.setFuture(m_tracksFuture);
+    // like a tap: from now on the drive is a playlist element
+    data[1] = QVariant(true);
+    pItem->setData(QVariant(data));
+}
+
+/// The tree item whose children are the drive's crates (the "Crates" folder)
+TreeItem* SeratoFeature::navCratesParent(TreeItem* pDatabase) const {
+    for (int i = 0; i < pDatabase->childRows(); ++i) {
+        TreeItem* pChild = pDatabase->child(i);
+        const QList<QVariant> data = pChild->getData().toList();
+        if (!data.isEmpty() && data[0].toString().isEmpty()) {
+            return pChild;
+        }
+    }
+    return nullptr;
+}
+
+QList<BrowseNavEntry> SeratoFeature::navChildren(const QString& source, const QStringList& sub) {
+    QList<BrowseNavEntry> out;
+    TreeItem* pDatabase = navDatabaseItem(source);
+    if (!pDatabase) {
+        return out;
+    }
+    const QString databasePath = pDatabase->getData().toList().value(0).toString();
+    QSqlDatabase database = m_pTrackCollection->database();
+    const int allId = browsenav::playlistIdForName(database, kSeratoPlaylistsTable, databasePath);
+
+    if (sub.isEmpty()) {
+        const auto add = [&out](const QString& label, const QString& key, bool leaf, const QString& detail) {
+            BrowseNavEntry entry;
+            entry.label = label;
+            entry.key = key;
+            entry.leaf = leaf;
+            entry.detail = detail;
+            entry.icon = key == QLatin1String("playlists") ? QStringLiteral("crates") : key;
+            out.append(entry);
+        };
+        // How many there are of each (the tracks, albums, artists ...): the same kind of count as on All Tracks
+        const auto count = [&](const QString& category) {
+            return allId >= 0 ? QString::number(browsenav::valueCount(database,
+                                        kSeratoLibraryTable,
+                                        kSeratoPlaylistTracksTable,
+                                        allId,
+                                        category))
+                              : QString();
+        };
+        std::function<int(TreeItem*)> countCrates = [&](TreeItem* pParent) {
+            int total = 0;
+            for (int i = 0; i < pParent->childRows(); ++i) {
+                TreeItem* pChild = pParent->child(i);
+                const QList<QVariant> childData = pChild->getData().toList();
+                const bool hasOwnCrate = !childData.isEmpty() && !childData[0].toString().isEmpty();
+                total += (hasOwnCrate ? 1 : 0) + (pChild->hasChildren() ? countCrates(pChild) : 0);
+            }
+            return total;
+        };
+        TreeItem* pCrates = navCratesParent(pDatabase);
+        const QString total = allId >= 0
+                ? QString::number(browsenav::trackCount(database, kSeratoPlaylistTracksTable, allId))
+                : QString();
+        // The order the DJ asked for: All Tracks, Crates, then the lists to pick from
+        add(tr("All Tracks"), QStringLiteral("all"), true, total);
+        add(tr("Crates"), QStringLiteral("playlists"), false, QString::number(pCrates ? countCrates(pCrates) : 0));
+        add(tr("Albums"), QStringLiteral("albums"), false, count(QStringLiteral("albums")));
+        add(tr("Artists"), QStringLiteral("artists"), false, count(QStringLiteral("artists")));
+        add(tr("BPM Ranges"), QStringLiteral("bpm"), false, count(QStringLiteral("bpm")));
+        add(tr("Keys"), QStringLiteral("keys"), false, count(QStringLiteral("keys")));
+        add(tr("Genres"), QStringLiteral("genres"), false, count(QStringLiteral("genres")));
+        return out;
+    }
+
+    const QString category = sub.first();
+    if (category == QLatin1String("playlists")) {
+        TreeItem* pParent = navCratesParent(pDatabase);
+        for (int i = 1; i < sub.size() && pParent; ++i) {
+            pParent = pParent->child(sub.at(i).toInt());
+        }
+        if (!pParent) {
+            return out;
+        }
+        for (int row = 0; row < pParent->childRows(); ++row) {
+            TreeItem* pChild = pParent->child(row);
+            const QList<QVariant> data = pChild->getData().toList();
+            const bool hasOwnCrate = !data.isEmpty() && !data[0].toString().isEmpty();
+            BrowseNavEntry entry;
+            entry.label = pChild->getLabel();
+            entry.key = QString::number(row);
+            entry.leaf = !pChild->hasChildren() && hasOwnCrate;
+            entry.detail = pChild->hasChildren() ? QString::number(pChild->childRows()) : QString();
+            entry.icon = pChild->hasChildren() ? QStringLiteral("folder") : QStringLiteral("crates");
+            out.append(entry);
+        }
+        browsenav::sortEntries(&out, true);
+        // A crate that holds other crates and is a crate itself: its own tracks come first
+        const QList<QVariant> parentData = pParent->getData().toList();
+        if (sub.size() > 1 && !parentData.isEmpty() && !parentData[0].toString().isEmpty()) {
+            BrowseNavEntry self;
+            self.label = tr("This crate's tracks");
+            self.key = QStringLiteral("self");
+            self.leaf = true;
+            out.prepend(self);
+        }
+        return out;
+    }
+    if (allId < 0) {
+        return out;
+    }
+    return browsenav::valueList(database, kSeratoLibraryTable, kSeratoPlaylistTracksTable, allId, category);
+}
+
+void SeratoFeature::navOpen(const QString& source, const QStringList& sub, const QString& label) {
+    Q_UNUSED(label);
+    if (sub.isEmpty()) {
+        return;
+    }
+    TreeItem* pDatabase = navDatabaseItem(source);
+    if (!pDatabase) {
+        return;
+    }
+    const QString databasePath = pDatabase->getData().toList().value(0).toString();
+    const QString category = sub.first();
+    if (category == QLatin1String("all")) {
+        openPlaylist(databasePath);
+        return;
+    }
+    if (category == QLatin1String("playlists")) {
+        TreeItem* pItem = navCratesParent(pDatabase);
+        for (int i = 1; i < sub.size() && pItem; ++i) {
+            if (sub.at(i) == QLatin1String("self")) {
+                break; // the crate we are in
+            }
+            pItem = pItem->child(sub.at(i).toInt());
+        }
+        if (!pItem) {
+            return;
+        }
+        const QList<QVariant> data = pItem->getData().toList();
+        if (!data.isEmpty() && !data[0].toString().isEmpty()) {
+            openPlaylist(data[0].toString());
+        }
+        return;
+    }
+    if (sub.size() < 2) {
+        return;
+    }
+    QSqlDatabase database = m_pTrackCollection->database();
+    const QString predicate = browsenav::filterPredicate(database, kSeratoLibraryTable, category, sub.at(1));
+    if (!predicate.isEmpty()) {
+        openPlaylist(databasePath, predicate);
+    }
 }

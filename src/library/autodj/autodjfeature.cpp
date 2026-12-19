@@ -73,8 +73,8 @@ AutoDJFeature::AutoDJFeature(Library* pLibrary,
     m_pShowPage = std::make_unique<ControlPushButton>(ConfigKey(QStringLiteral("[AutoDJ]"), QStringLiteral("show_page")));
     connect(m_pShowPage.get(), &ControlObject::valueChanged, this, [this](double pressed) {
         if (pressed > 0.5) {
-            emit featureIsLoading(this, true); // selects the row in the sidebar
-            activate();
+            // Auto DJ is on the TOOLS tab: the page opens there
+            m_pLibrary->showAutoDJ();
         }
     });
 

@@ -5,6 +5,8 @@
 #include <QSet>
 #include <QThreadPool>
 
+#include "library/newestfirstqueue.h"
+
 #include "library/baseexternalplaylistmodel.h"
 #include "library/coverart.h"
 
@@ -39,12 +41,11 @@ class SeratoPlaylistModel : public BaseExternalPlaylistModel {
 
   private:
     mutable QHash<QString, CoverInfo> m_coverInfoByLocation;
-    mutable QSet<QString> m_coverLookupStarted;
     bool m_coverRefreshQueued = false;
     mutable QHash<QString, QByteArray> m_overviewByLocation;
-    mutable QSet<QString> m_overviewLookupStarted;
     bool m_overviewRefreshQueued = false;
-    // One low-priority worker: lookups read tags off the USB stick one at a time and leave the
-    // CPU to the UI.
-    mutable QThreadPool m_lookupPool;
+    // Lookups read tags off the USB stick on low-priority workers, newest request first; the waveforms have workers of
+    // their own, so a slow cover read does not hold them up.
+    mutable NewestFirstQueue m_coverQueue{1};
+    mutable NewestFirstQueue m_overviewQueue{2};
 };

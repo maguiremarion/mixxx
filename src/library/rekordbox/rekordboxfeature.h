@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "library/browsenav/browsenavigator.h"
 #include <QFuture>
 #include <QHash>
 #include <QSet>
@@ -31,6 +32,8 @@
 #include <QTimer>
 #include <QPointer>
 #include <QThreadPool>
+
+#include "library/newestfirstqueue.h"
 #include <QFutureWatcher>
 #include <QStringListModel>
 #include <QtConcurrentRun>
@@ -48,6 +51,8 @@
 
 class TrackCollectionManager;
 class BaseExternalPlaylistModel;
+
+struct RekordboxOverview;
 
 class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
     Q_OBJECT
@@ -70,7 +75,11 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
     /// The Overview column: Rekordbox's own 400 point preview waveform (from the track's ANLZ
     /// analysis file), read on a background thread the first time a row is drawn. Empty until
     /// it is ready (or if the track has none); the column repaints when it arrives.
-    QByteArray previewWaveform(const QModelIndex& index) const;
+    /// The overview of the track in a row (its waveform, in colour when the drive has it, and the hot cue marks), read from
+    /// the drive's analysis files in the background: empty until that has finished.
+    std::shared_ptr<const RekordboxOverview> previewWaveform(const QModelIndex& index) const;
+    /// The track's length in seconds (what the hot cue marks are placed by), 0 if unknown
+    double trackDurationSec(const QModelIndex& index) const;
     QAbstractItemDelegate* delegateForColumn(const int index, QObject* pParent) override;
     /// getTrack() reads the MP3 and the analysis files from the (slow) USB stick.
     bool isGetTrackExpensive() const override {
@@ -83,14 +92,12 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
 
   private:
     mutable QHash<QString, CoverInfo> m_coverInfoByLocation;
-    // Locations whose cover is being looked up (or already was).
-    mutable QSet<QString> m_coverLookupStarted;
-    // One low-priority worker: lookups read tags off the USB stick one at a time and
-    // leave the CPU to the UI.
-    mutable QThreadPool m_coverLookupPool;
+    // The covers are pulled out of the audio files on the USB stick: one low-priority worker, newest request first (a
+    // slow read must not hold up the waveforms, which have workers of their own).
+    mutable NewestFirstQueue m_coverQueue{1};
     bool m_coverRefreshQueued = false;
-    mutable QHash<QString, QByteArray> m_previewByAnlzPath;
-    mutable QSet<QString> m_previewLookupStarted;
+    mutable QHash<QString, std::shared_ptr<const RekordboxOverview>> m_previewByAnlzPath;
+    mutable NewestFirstQueue m_previewQueue{2};
     bool m_previewRefreshQueued = false;
     // Bumped whenever the selection moves on, so queued preparations for rows the user has
     // already left are skipped.
@@ -100,7 +107,7 @@ class RekordboxPlaylistModel : public BaseExternalPlaylistModel {
 
 class WLibraryTextBrowser;
 
-class RekordboxFeature : public BaseExternalLibraryFeature {
+class RekordboxFeature : public BaseExternalLibraryFeature, public BrowseNavProvider {
     Q_OBJECT
   public:
     RekordboxFeature(Library* pLibrary, UserSettingsPointer pConfig);
@@ -117,6 +124,14 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     /// a drive's playlists are already there when it is tapped.
     void preloadDevices();
 
+    // BrowseNavProvider: the nested Browse pages (drive > Rekordbox > Playlists / Artists / ... > tracks)
+    QString navName() const override;
+    QList<BrowseNavEntry> navSources() override;
+    bool navNeedsPrepare(const QString& source) override;
+    void navPrepare(const QString& source) override;
+    QList<BrowseNavEntry> navChildren(const QString& source, const QStringList& sub) override;
+    void navOpen(const QString& source, const QStringList& sub, const QString& label) override;
+
   public slots:
     void activate() override;
     void activateChild(const QModelIndex& index) override;
@@ -132,7 +147,11 @@ class RekordboxFeature : public BaseExternalLibraryFeature {
     void startNextQueuedParse();
     TreeItem* findDeviceItem(const QString& devicePath) const;
     void showLoadingPage(const QString& heading, const QString& message, bool animate);
-    void openPlaylistDeferred(const QString& label, const QString& playlist);
+    void openPlaylistDeferred(const QString& label,
+            const QString& playlist,
+            const QString& trackFilterSql = QString());
+    TreeItem* navPlaylistsParent(TreeItem* pDevice) const;
+    TreeItem* navDeviceItem(const QString& key) const;
     void leaveViewOfRemovedDevices();
     void updateLoadingPage();
     std::unique_ptr<BaseSqlTableModel> createPlaylistModelForPlaylist(

@@ -8,6 +8,7 @@
 #include <QVariant>
 
 #include "library/browse/browsetablemodel.h"
+#include "library/browsenav/browsenavigator.h"
 #include "library/libraryfeature.h"
 #include "library/proxytrackmodel.h"
 #include "preferences/usersettings.h"
@@ -21,7 +22,7 @@ class WLibrarySidebar;
 class QModelIndex;
 class FolderTreeModel;
 
-class BrowseFeature : public LibraryFeature {
+class BrowseFeature : public LibraryFeature, public BrowseNavProvider {
     Q_OBJECT
   public:
     BrowseFeature(Library* pLibrary,
@@ -41,6 +42,25 @@ class BrowseFeature : public LibraryFeature {
 
     /// Read the "Removable Devices" entry again (drives plugged in since it was last opened).
     void refreshDevices();
+
+    // BrowseNavProvider: the Computer in the nested Browse pages (Computer > drive > folders > the tracks in a folder)
+    QString navName() const override {
+        return QStringLiteral("Folders");
+    }
+    QList<BrowseNavEntry> navSources() override;
+    bool navNeedsPrepare(const QString&) override {
+        return false;
+    }
+    void navPrepare(const QString&) override {
+    }
+    QList<BrowseNavEntry> navChildren(const QString& source, const QStringList& sub) override;
+    void navOpen(const QString& source, const QStringList& sub, const QString& label) override;
+    bool navHidesStep() const override {
+        return true;
+    }
+    bool navFallback() const override {
+        return true;
+    }
 
   public slots:
     void slotAddQuickLink();

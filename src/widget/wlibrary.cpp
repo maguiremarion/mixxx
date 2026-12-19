@@ -51,6 +51,11 @@ bool WLibrary::registerView(const QString& name, QWidget* pView) {
     return true;
 }
 
+bool WLibrary::isViewActive(const QString& name) const {
+    QWidget* pWidget = m_viewMap.value(name, nullptr);
+    return pWidget != nullptr && currentWidget() == pWidget;
+}
+
 void WLibrary::switchToView(const QString& name) {
     const auto lock = lockMutex(&m_mutex);
     //qDebug() << "WLibrary::switchToView" << name;

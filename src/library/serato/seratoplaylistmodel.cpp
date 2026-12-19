@@ -28,8 +28,6 @@ SeratoPlaylistModel::SeratoPlaylistModel(QObject* parent,
                   "serato_playlists",
                   "serato_playlist_tracks",
                   trackSource) {
-    m_lookupPool.setMaxThreadCount(1);
-    m_lookupPool.setThreadPriority(QThread::LowPriority);
 }
 
 void SeratoPlaylistModel::initSortColumnMapping() {
@@ -259,13 +257,12 @@ QByteArray SeratoPlaylistModel::overviewWaveform(const QModelIndex& index) const
     if (cached != m_overviewByLocation.constEnd()) {
         return cached.value();
     }
-    if (m_overviewLookupStarted.contains(location)) {
+    if (m_overviewQueue.isQueued(location) && !m_overviewQueue.isBuried(location)) {
         return QByteArray(); // being read
     }
-    m_overviewLookupStarted.insert(location);
 
     QPointer<SeratoPlaylistModel> self(const_cast<SeratoPlaylistModel*>(this));
-    (void)QtConcurrent::run(&m_lookupPool, [self, location]() {
+    m_overviewQueue.queue(location, [self, location]() {
         const QByteArray overview = readOverview(location);
         if (!self) {
             return;
@@ -276,6 +273,7 @@ QByteArray SeratoPlaylistModel::overviewWaveform(const QModelIndex& index) const
                     if (!self) {
                         return;
                     }
+                    self->m_overviewQueue.done(location);
                     self->m_overviewByLocation.insert(location, overview);
                     // One repaint of the column for a burst of results.
                     if (self->m_overviewRefreshQueued) {
@@ -306,14 +304,13 @@ CoverInfo SeratoPlaylistModel::getCoverInfo(const QModelIndex& index) const {
     if (cached != m_coverInfoByLocation.constEnd()) {
         return cached.value();
     }
-    if (m_coverLookupStarted.contains(location)) {
+    if (m_coverQueue.isQueued(location) && !m_coverQueue.isBuried(location)) {
         return CoverInfo(); // being looked up
     }
-    m_coverLookupStarted.insert(location);
 
     const QString album = getFieldString(index, ColumnCache::COLUMN_LIBRARYTABLE_ALBUM);
     QPointer<SeratoPlaylistModel> self(const_cast<SeratoPlaylistModel*>(this));
-    (void)QtConcurrent::run(&m_lookupPool, [self, location, album]() {
+    m_coverQueue.queue(location, [self, location, album]() {
         CoverInfo coverInfo;
         if (QFile::exists(location)) {
             const mixxx::FileInfo fileInfo(location);
@@ -332,6 +329,7 @@ CoverInfo SeratoPlaylistModel::getCoverInfo(const QModelIndex& index) const {
                     if (!self) {
                         return;
                     }
+                    self->m_coverQueue.done(location);
                     self->m_coverInfoByLocation.insert(location, coverInfo);
                     if (self->m_coverRefreshQueued) {
                         return;

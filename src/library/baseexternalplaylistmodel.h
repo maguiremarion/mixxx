@@ -17,8 +17,11 @@ class BaseExternalPlaylistModel : public BaseSqlTableModel {
 
     ~BaseExternalPlaylistModel() override;
 
-    void setPlaylist(const QString& path_name);
-    void setPlaylistById(int playlistId);
+    /// `trackFilterSql` (optional) is a WHERE condition on the playlist's track rows (it can refer to `track_id`), e.g.
+    /// "track_id IN (SELECT id FROM rekordbox_library WHERE artist = 'X')": only those tracks of the playlist are shown
+    /// (the Browse navigation's Artists / Genres / Keys / BPM lists).
+    void setPlaylist(const QString& path_name, const QString& trackFilterSql = QString());
+    void setPlaylistById(int playlistId, const QString& trackFilterSql = QString());
 
     TrackPointer getTrack(const QModelIndex& index) const override;
     TrackId getTrackId(const QModelIndex& index) const override;
@@ -38,5 +41,7 @@ class BaseExternalPlaylistModel : public BaseSqlTableModel {
     QString m_playlistTracksTable;
     QSharedPointer<BaseTrackCache> m_trackSource;
     int m_currentPlaylistId;
+    QString m_currentFilter;
     QHash<int, QString> m_searchTexts;
+    int searchTextKey(int playlistId, const QString& filter) const;
 };

@@ -31,6 +31,8 @@ class WLibrary : public QStackedWidget, public WBaseWidget {
     // registration was successful. Registered widget must implement the
     // LibraryView interface.
     bool registerView(const QString& name, QWidget* view);
+    /// True when the view registered under `name` is the one on screen.
+    bool isViewActive(const QString& name) const;
 
     LibraryView* getActiveView() const;
     WTrackTableView* getCurrentTrackTableView() const;

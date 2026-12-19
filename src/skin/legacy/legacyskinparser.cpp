@@ -59,6 +59,7 @@
 #include "widget/wknobcomposed.h"
 #include "widget/wlabel.h"
 #include "widget/wlibrary.h"
+#include "widget/wbrowsecrumbs.h"
 #include "widget/wlibrarysidebar.h"
 #include "widget/wnumber.h"
 #include "widget/wnumberdb.h"
@@ -648,6 +649,8 @@ QList<QWidget*> LegacySkinParser::parseNode(const QDomElement& node) {
         result = wrapWidget(parseSplitter(node));
     } else if (nodeName == "LibrarySidebar") {
         result = wrapWidget(parseLibrarySidebar(node));
+    } else if (nodeName == "BrowseCrumbs") {
+        result = wrapWidget(parseBrowseCrumbs(node));
     } else if (nodeName == "Library") {
         result = wrapWidget(parseLibrary(node));
     } else if (nodeName == "Key") {
@@ -1742,6 +1745,12 @@ QWidget* LegacySkinParser::parseLibrary(const QDomElement& node) {
     commonWidgetSetup(node, pLibraryWidget, false);
 
     return pLibraryWidget;
+}
+
+QWidget* LegacySkinParser::parseBrowseCrumbs(const QDomElement& node) {
+    auto* pCrumbs = new WBrowseCrumbs(m_pParent, m_pLibrary->browseNavigator());
+    commonWidgetSetup(node, pCrumbs, false);
+    return pCrumbs;
 }
 
 QWidget* LegacySkinParser::parseLibrarySidebar(const QDomElement& node) {
