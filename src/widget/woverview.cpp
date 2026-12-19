@@ -9,6 +9,7 @@
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPen>
+#include <QRegularExpression>
 #include <QVBoxLayout>
 
 #include "analyzer/analyzerprogress.h"
@@ -516,9 +517,51 @@ void WOverview::slotScalingChanged() {
     update();
 }
 
+namespace {
+
+/// The number (0 for the first) of the hot cue a mark stands for. The mark set knows it for the automatic marks; a mark
+/// written out in the skin has none, but its position control is called "hotcue_3_position".
+int hotCueOfMark(const WaveformMark& mark) {
+    if (mark.getHotCue() != Cue::kNoHotCue) {
+        return mark.getHotCue();
+    }
+    static const QRegularExpression kHotCueControl(QStringLiteral("^hotcue_(\\d+)_position$"));
+    const QRegularExpressionMatch match = kHotCueControl.match(mark.getItem());
+    return match.hasMatch() ? match.captured(1).toInt() - 1 : Cue::kNoHotCue;
+}
+
+/// A hot cue's letter: A for the first, B for the second ... (a number past Z)
+QString hotCueLetter(int hotcue) {
+    if (hotcue >= 0 && hotcue < 26) {
+        return QString(QChar(QLatin1Char(static_cast<char>('A' + hotcue))));
+    }
+    return QString::number(hotcue + 1);
+}
+
+/// The text colour that reads best on a flag of the given colour
+QColor flagTextColor(const QColor& fill) {
+    const auto linear = [](double c) {
+        return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    const double luminance = 0.2126 * linear(fill.redF()) + 0.7152 * linear(fill.greenF()) +
+            0.0722 * linear(fill.blueF());
+    return luminance > 0.25 ? QColor(0x10, 0x10, 0x10) : QColor(0xff, 0xff, 0xff);
+}
+
+} // namespace
+
 void WOverview::updateCues(const QList<CuePointer> &loadedCues) {
     for (const CuePointer& currentCue : loadedCues) {
-        const WaveformMarkPointer pMark = m_marks.getHotCueMark(currentCue->getHotCue());
+        WaveformMarkPointer pMark = m_marks.getHotCueMark(currentCue->getHotCue());
+        if (!pMark && currentCue->getHotCue() >= 0) {
+            // a mark written out in the skin: found by its control's name
+            for (const WaveformMarkPointer& pCandidate : std::as_const(m_marks)) {
+                if (hotCueOfMark(*pCandidate) == currentCue->getHotCue()) {
+                    pMark = pCandidate;
+                    break;
+                }
+            }
+        }
 
         if (pMark != nullptr && pMark->isValid() && pMark->isVisible()
             && pMark->getSamplePosition() != Cue::kNoPosition) {
@@ -532,12 +575,12 @@ void WOverview::updateCues(const QList<CuePointer> &loadedCues) {
                         currentCue->getType() == mixxx::CueType::Loop ||
                         currentCue->getType() == mixxx::CueType::Jump) &&
                     hotcueNumber != Cue::kNoHotCue) {
-                // Prepend the hotcue number to hotcues' labels
+                // Prepend the hotcue letter to hotcues' labels
                 QString newLabel = currentCue->getLabel();
                 if (newLabel.isEmpty()) {
-                    newLabel = QString::number(hotcueNumber + 1);
+                    newLabel = hotCueLetter(hotcueNumber);
                 } else {
-                    newLabel = QString("%1: %2").arg(hotcueNumber + 1).arg(newLabel);
+                    newLabel = QString("%1: %2").arg(hotCueLetter(hotcueNumber), newLabel);
                 }
 
                 if (pMark->m_text != newLabel) {
@@ -1101,11 +1144,22 @@ void WOverview::drawMarks(QPainter* pPainter, const float offset, const float ga
             }
         }
 
-        pPainter->setPen(pMark->borderColor());
-        pPainter->drawLine(bgLine);
+        // Hot cues (on a horizontal overview) have their own look: a thin line in the cue's colour with a dark edge
+        // each side, and a small solid flag with the cue's letter. The Rekordbox tables' Overview column draws them the same.
+        const bool isHotCueFlag = hotCueOfMark(*pMark) != Cue::kNoHotCue &&
+                m_orientation == Qt::Horizontal;
+        if (isHotCueFlag) {
+            const int lineX = static_cast<int>(markPosition);
+            const int unit = std::max(1, static_cast<int>(m_scaleFactor));
+            pPainter->fillRect(QRect(lineX - unit, 0, 3 * unit, height()), QColor(0, 0, 0, 190));
+            pPainter->fillRect(QRect(lineX, 0, unit, height()), pMark->fillColor());
+        } else {
+            pPainter->setPen(pMark->borderColor());
+            pPainter->drawLine(bgLine);
 
-        pPainter->setPen(pMark->fillColor());
-        pPainter->drawLine(line);
+            pPainter->setPen(pMark->fillColor());
+            pPainter->drawLine(line);
+        }
 
         if (rect.isValid()) {
             QColor rangeColor = pMark->fillColor();
@@ -1122,7 +1176,46 @@ void WOverview::drawMarks(QPainter* pPainter, const float offset, const float ga
             pPainter->fillRect(rect, rangeColor);
         }
 
-        if (!pMark->m_text.isEmpty()) {
+        if (isHotCueFlag) {
+            // Just the letter (the cue's name too while the mouse is over it) in a small box centred on the line, at its
+            // top or bottom as the skin says, like the head of a pin.
+            QString text = pMark->m_text;
+            if (pMark != m_pHoveredMark) {
+                const qsizetype colon = text.indexOf(QLatin1Char(':'));
+                if (colon > 0) {
+                    text.truncate(colon);
+                }
+            }
+            if (text.isEmpty()) {
+                text = hotCueLetter(hotCueOfMark(*pMark));
+            }
+            QFont flagFont = markerFont;
+            flagFont.setPixelSize(static_cast<int>(std::min(m_iLabelFontSize, 8) * m_scaleFactor));
+            const QFontMetrics flagMetrics(flagFont);
+            const int flagHeight = WaveformMarkLabel::flagHeight(flagMetrics, text);
+            const float flagWidth = static_cast<float>(
+                    std::max(flagHeight, flagMetrics.boundingRect(text).width() + 4));
+            const int lineX = static_cast<int>(markPosition);
+            const int unit = std::max(1, static_cast<int>(m_scaleFactor));
+            // centred on the line, kept inside the widget
+            const double flagLeft = std::clamp(lineX + unit / 2.0 - flagWidth / 2.0,
+                    0.0,
+                    std::max(0.0, static_cast<double>(width()) - flagWidth));
+            QPointF flagPoint(flagLeft, 0.0);
+            flagPoint.setY((pMark->m_align & Qt::AlignVertical_Mask) == Qt::AlignBottom
+                            ? static_cast<double>(height())
+                            : static_cast<double>(flagHeight));
+            const QColor flagFill = pMark->fillColor();
+            pMark->m_label.prerender(flagPoint,
+                    QPixmap(),
+                    text,
+                    flagFont,
+                    flagTextColor(flagFill),
+                    flagFill,
+                    width(),
+                    devicePixelRatioF(),
+                    QColor(0, 0, 0, 120));
+        } else if (!pMark->m_text.isEmpty()) {
             Qt::Alignment halign = pMark->m_align & Qt::AlignHorizontal_Mask;
             Qt::Alignment valign = pMark->m_align & Qt::AlignVertical_Mask;
 
@@ -1404,11 +1497,18 @@ void WOverview::drawMarkLabels(QPainter* pPainter, const float offset, const flo
     QFontMetricsF fontMetrics(markerFont);
 
     // Draw WaveformMark labels
+    QRectF lastHotCueFlag;
     for (const auto& pMark : std::as_const(m_marks)) {
         if (m_pHoveredMark != nullptr && pMark != m_pHoveredMark) {
             if (pMark->m_label.intersects(m_pHoveredMark->m_label)) {
                 continue;
             }
+        }
+        // a hot cue's flag is left out where it would sit on the one before it (its line is still drawn)
+        const bool isHotCueFlag = hotCueOfMark(*pMark) != Cue::kNoHotCue &&
+                m_orientation == Qt::Horizontal;
+        if (isHotCueFlag && pMark != m_pHoveredMark && pMark->m_label.intersects(lastHotCueFlag)) {
+            continue;
         }
         if (m_bShowCueTimes &&
                 (pMark->m_label.intersects(m_cuePositionLabel) ||
@@ -1421,6 +1521,15 @@ void WOverview::drawMarkLabels(QPainter* pPainter, const float offset, const flo
         }
 
         pMark->m_label.draw(pPainter);
+        if (isHotCueFlag) {
+            lastHotCueFlag = pMark->m_label.area();
+            // the line's colour runs on into the box: its core covers the box's outline on the row where the line meets it
+            const bool atTop = (pMark->m_align & Qt::AlignVertical_Mask) != Qt::AlignBottom;
+            const int unit = std::max(1, static_cast<int>(m_scaleFactor));
+            const int joinRow = atTop ? static_cast<int>(lastHotCueFlag.bottom()) - 1
+                                      : static_cast<int>(lastHotCueFlag.top());
+            pPainter->fillRect(QRect(static_cast<int>(pMark->m_linePosition), joinRow, unit, 1), pMark->fillColor());
+        }
     }
 
     if (m_bShowCueTimes) {
