@@ -215,7 +215,7 @@ bool WEffectSelector::isListOpen() const {
 void WEffectSelector::openList(int highlightRow) {
     constexpr int kRowHeight = 40;
     constexpr int kMaxVisibleRows = 7;
-    constexpr int kScrollBarWidth = 22;
+    constexpr int kScrollBarWidth = 24;
     if (!m_pList) {
         m_pList = new QListWidget(window());
         m_pList->setWindowFlags(Qt::ToolTip | Qt::FramelessWindowHint);
@@ -234,9 +234,12 @@ void WEffectSelector::openList(int highlightRow) {
                 // (no ::item:selected rule: a styled selected item is laid out with different padding, which moved
                 // the highlighted name to the right)
                 "QListWidget::item { min-height: 40px; padding: 0 12px; }"
-                "QScrollBar:vertical { background: #1c1c1c; width: 22px; border: none; }"
-                "QScrollBar::handle:vertical { background: #5a5a60; min-height: 40px; border-radius: 0; }"
-                "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"));
+                // the same scroll bar as the track tables
+                "QScrollBar:vertical { background-color: #262626; border: 0; width: 24px; margin: 0; }"
+                "QScrollBar::handle:vertical { background-color: #585858; min-height: 56px; margin: 3px; border: 0; }"
+                "QScrollBar::handle:vertical:pressed { background-color: #3478f2; }"
+                "QScrollBar::add-page, QScrollBar::sub-page { background-color: #181818; }"
+                "QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }"));
         connect(m_pList, &QListWidget::itemClicked, this, [this](QListWidgetItem* pItem) {
             // A tap on a name loads that effect now
             const int row = m_pList->row(pItem);
