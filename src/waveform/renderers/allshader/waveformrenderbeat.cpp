@@ -123,8 +123,10 @@ bool WaveformRenderBeat::preprocessInner() {
     const auto isDownbeat = [downbeatPhase](int beatIndex) {
         return ((beatIndex - downbeatPhase) % 4 + 4) % 4 == 0;
     };
-    // Bar starts are drawn on top in red, except in the slip and per-stem layouts.
-    const bool drawDownbeats = !m_isSlipRenderer && !splitStemTracks;
+    // Bar starts are drawn on top in red, except in the per-stem layout. The slip layer (what the top half of the
+    // waveform shows while a loop roll or another slip is on) has them too, or the red ticks would disappear from
+    // the top edge for as long as it lasts: the slip layer covers the ones the normal layer drew there.
+    const bool drawDownbeats = !splitStemTracks;
     int numDownbeatsInRange = 0;
     for (auto it = firstShownBeat; it != trackBeats->cend() && *it <= endPosition; ++it) {
         if (drawDownbeats && isDownbeat(firstShownIndex + numBeatsInRange)) {
@@ -143,7 +145,9 @@ bool WaveformRenderBeat::preprocessInner() {
 
     VertexUpdater vertexUpdater{geometry().vertexDataAs<Geometry::Point2D>()};
 
-    m_pDownbeatNode->geometry().allocate(numDownbeatsInRange * numVerticesPerLine * 2);
+    // (the slip layer has its ticks at the top edge only)
+    m_pDownbeatNode->geometry().allocate(
+            numDownbeatsInRange * numVerticesPerLine * (m_isSlipRenderer ? 1 : 2));
     VertexUpdater downbeatUpdater{
             m_pDownbeatNode->geometry().vertexDataAs<Geometry::Point2D>()};
 
@@ -154,15 +158,6 @@ bool WaveformRenderBeat::preprocessInner() {
     const float tickLength = std::min(rendererBreadth / 4.f, 14.f);
     const float downbeatTickLength = std::min(rendererBreadth / 3.f, 22.f);
 
-    // The waveform's position is no longer rounded to whole pixels (it moves by fractions of a pixel), so a tick rounded
-    // on its own - to the nearest pixel of the SCREEN - flipped at a different moment from its neighbours: the gaps between
-    // ticks seemed to catch up and slow down. A tick is placed like the waveform's columns instead: on the pixel grid of
-    // the whole TRACK (a beat's own pixel never changes), then everything is moved by the same fraction of a pixel.
-    const double audioSamplePerPixel = m_waveformRenderer->getAudioSamplePerPixel();
-    const double firstTrackPixel = audioSamplePerPixel > 0.0
-            ? firstDisplayedPosition * trackSamples / 2.0 / audioSamplePerPixel
-            : 0.0;
-
     int beatIndex = firstShownIndex;
     for (auto it = trackBeats->iteratorFrom(startPosition);
             it != trackBeats->cend() && *it <= endPosition;
@@ -172,10 +167,10 @@ bool WaveformRenderBeat::preprocessInner() {
                 m_waveformRenderer->transformSamplePositionInRendererWorld(
                         beatPosition, positionType);
 
-        if (audioSamplePerPixel > 0.0) {
-            const double beatTrackPixel = beatPosition / 2.0 / audioSamplePerPixel;
-            xBeatPoint = std::round(beatTrackPixel * devicePixelRatio) / devicePixelRatio - firstTrackPixel;
-        }
+        // The exact position, not rounded to a pixel: the waveform moves by fractions of a pixel, and a tick that hops from
+        // pixel to pixel beside it flips at its own moment. It is also what makes the ticks of two decks that are beat synced
+        // land on the same pixels: each rounded to the pixel grid of ITS OWN track (that was tried), the two decks'
+        // roundings disagreed on one beat of a bar in four.
 
         const float x1 = static_cast<float>(xBeatPoint);
         const float x2 = x1 + 2.f;
@@ -194,8 +189,10 @@ bool WaveformRenderBeat::preprocessInner() {
             if (drawDownbeats && isDownbeat(beatIndex)) {
                 // the first beat of a bar: a longer tick, in red, as wide as the others
                 downbeatUpdater.addRectangle({x1, 0.f}, {x2, downbeatTickLength});
-                downbeatUpdater.addRectangle({x1, rendererBreadth - downbeatTickLength},
-                        {x2, rendererBreadth});
+                if (!m_isSlipRenderer) {
+                    downbeatUpdater.addRectangle({x1, rendererBreadth - downbeatTickLength},
+                            {x2, rendererBreadth});
+                }
             }
         }
     }

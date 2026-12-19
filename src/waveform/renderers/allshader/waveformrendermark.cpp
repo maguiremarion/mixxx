@@ -56,10 +56,11 @@ class WaveformMarkNode : public rendergraph::GeometryNode {
         markDirtyMaterial();
     }
     void update(float x, float y, float devicePixelRatio) {
+        // (x is not on the pixel grid here: the waveform moves by fractions of a pixel, and a mark that hopped from pixel to
+        // pixel beside it looked jumpy. The mark's texture is filtered linearly, so it moves smoothly too.)
 #ifdef MIXXX_DEBUG_ASSERTIONS_ENABLED
         const float epsilon = 1e-6f;
         auto roundToPixel = createFunctionRoundToPixel(devicePixelRatio);
-        DEBUG_ASSERT(std::abs(x - roundToPixel(x)) < epsilon);
         DEBUG_ASSERT(std::abs(y - roundToPixel(y)) < epsilon);
 #endif
         TexturedVertexUpdater vertexUpdater{
@@ -378,7 +379,7 @@ void allshader::WaveformRenderMark::update() {
         if (drawOffset > -markWidth &&
                 drawOffset < m_waveformRenderer->getLength()) {
             pMarkNodeGraphics->update(
-                    roundToPixel(drawOffset),
+                    drawOffset,
                     !m_isSlipRenderer && slipActive
                             ? roundToPixel(m_waveformRenderer->getBreadth() / 2.f)
                             : 0,
@@ -409,21 +410,21 @@ void allshader::WaveformRenderMark::update() {
                     QColor color = pMark->fillColor();
                     color.setAlphaF(0.4f);
                     updateRangeNode(pRangeChild,
-                            QRectF(QPointF(roundToPixel(currentMarkPos),
+                            QRectF(QPointF(currentMarkPos,
                                            !m_isSlipRenderer && slipActive
                                                    ? roundToPixel(
                                                              m_waveformRenderer
                                                                      ->getBreadth() /
                                                              2)
                                                    : 0.f),
-                                    QPointF(roundToPixel(currentMarkEndPos),
+                                    QPointF(currentMarkEndPos,
                                             roundToPixel(m_waveformRenderer
                                                             ->getBreadth()))),
                             color);
                     pRangeChild = static_cast<GeometryNode*>(pRangeChild->nextSibling());
                 } else {
                     pMarkEndNodeGraphics->update(
-                            roundToPixel(currentMarkEndPos - markWidth / 2.f),
+                            currentMarkEndPos - markWidth / 2.f,
                             !m_isSlipRenderer && slipActive
                                     ? roundToPixel(m_waveformRenderer->getBreadth() / 2)
                                     : 0,

@@ -1507,7 +1507,10 @@ QSurfaceFormat WaveformWidgetFactory::getSurfaceFormat(UserSettingsPointer pConf
     // On Linux, horrible FPS were seen with "VSync off" before switching to QOpenGLWindow too
     format.setSwapInterval(vsyncMode == VSyncThread::ST_PLL ? 1 : 0);
     // Multisampling: lets the waveform move by fractions of a pixel (smooth scrolling zoomed out).
-    format.setSamples(4);
+    // MIXXX_WAVEFORM_SAMPLES overrides the 4 (0 = off), to see whether the multisampling causes an artifact.
+    bool samplesOk = false;
+    const int samples = qEnvironmentVariableIntValue("MIXXX_WAVEFORM_SAMPLES", &samplesOk);
+    format.setSamples(samplesOk ? std::max(0, samples) : 4);
 #endif
 
 #ifdef FORCE_GLES
