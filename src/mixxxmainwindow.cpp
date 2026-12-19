@@ -32,6 +32,7 @@
 #include <QWindow>
 
 #include "widget/wnotice.h"
+#include "widget/wtoastnotice.h"
 #include "widget/tooltipqopengl.h"
 #include "widget/winitialglwidget.h"
 #endif
@@ -1926,16 +1927,18 @@ void MixxxMainWindow::slotLibraryScanSummaryDlg(const LibraryScanResultSummary& 
         return;
     }
 
-    QMessageBox* pMsg = new QMessageBox();
-    pMsg->setAttribute(Qt::WA_DeleteOnClose);
-    pMsg->setTextFormat(Qt::RichText); // required to get bold text with <b> tags
-    pMsg->setWindowTitle(tr("Library scan")); // short: the title bar cuts a long one off
-
+    // A small (i) notice in the top right corner with the details, not a dialog in the middle of the screen that has to
+    // be answered: it goes away by itself after a few seconds, or when it is tapped.
+    if (!m_pScanNotice) {
+        m_pScanNotice = new WToastNotice(this);
+    }
+    auto* pNotice = static_cast<WToastNotice*>(m_pScanNotice.data());
     if (result.noDirectoriesConfigured) {
-        pMsg->setText(tr("No music directories configured for scanning.") +
-                QStringLiteral("<br>") +
-                tr("Add directories in the library preferences."));
-        pMsg->show();
+        // (no scan happened, so it is not "complete")
+        pNotice->showNotice(tr("Library Scan"),
+                tr("No music directories configured for scanning.") +
+                        QStringLiteral("<br>") +
+                        tr("Add directories in the library preferences."));
         return;
     }
 
@@ -1950,36 +1953,31 @@ void MixxxMainWindow::slotLibraryScanSummaryDlg(const LibraryScanResultSummary& 
     const auto plural = [](int n, const QString& one, const QString& many) {
         return n == 1 ? one : many.arg(n);
     };
-    QString summary;
+    QStringList lines;
     if (result.numNewTracks == 0 &&
             result.numMovedTracks == 0 &&
             result.numNewMissingTracks == 0 &&
             result.numRediscoveredTracks == 0) {
-        summary += tr("No changes found.") + QStringLiteral("<br>");
+        lines << tr("No changes found.");
     } else {
         if (result.numNewTracks != 0) {
-            summary += plural(result.numNewTracks, tr("1 new track found"), tr("%1 new tracks found")) +
-                    QStringLiteral("<br>");
+            lines << plural(result.numNewTracks, tr("1 new track found"), tr("%1 new tracks found"));
         }
         if (result.numMovedTracks != 0) {
-            summary += plural(result.numMovedTracks, tr("1 track moved"), tr("%1 tracks moved")) +
-                    QStringLiteral("<br>");
+            lines << plural(result.numMovedTracks, tr("1 track moved"), tr("%1 tracks moved"));
         }
         if (result.numNewMissingTracks != 0) {
-            summary += plural(result.numNewMissingTracks, tr("1 track removed"), tr("%1 tracks removed")) +
-                    QStringLiteral("<br>");
+            lines << plural(result.numNewMissingTracks, tr("1 track removed"), tr("%1 tracks removed"));
         }
         if (result.numRediscoveredTracks != 0) {
-            summary += plural(result.numRediscoveredTracks, tr("1 track restored"), tr("%1 tracks restored")) +
-                    QStringLiteral("<br>");
+            lines << plural(result.numRediscoveredTracks, tr("1 track restored"), tr("%1 tracks restored"));
         }
     }
-    summary += QStringLiteral("<br><b>") +
+    lines << QStringLiteral("<b>") +
             plural(result.tracksTotal, tr("1 total track available"), tr("%1 total tracks available")) +
             QStringLiteral("</b>");
 
-    pMsg->setText(summary);
-    pMsg->show();
+    pNotice->showNotice(tr("Library Scan Complete"), lines.join(QStringLiteral("<br>")));
 }
 
 void MixxxMainWindow::slotShowKeywheel(bool toggle) {

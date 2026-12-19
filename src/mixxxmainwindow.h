@@ -141,6 +141,7 @@ class MixxxMainWindow : public QMainWindow {
     std::unique_ptr<ControlObject> m_pBlinkControl;
     std::unique_ptr<ControlObject> m_pBlinkFxControl;
     QPointer<QWidget> m_pAudioBox; // "Audio device disconnected", see the constructor
+    QPointer<QWidget> m_pScanNotice; // the little (i) notice in the top right corner (see slotLibraryScanSummaryDlg)
 #ifndef __APPLE__
     Qt::WindowStates m_prevState;
 #endif
